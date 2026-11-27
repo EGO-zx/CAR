@@ -3,6 +3,7 @@
 ".\objects\main.o"
 ".\objects\img_process.o"
 ".\objects\ring_process.o"
+".\objects\reverse_process.o"
 ".\objects\ring_s1.o"
 ".\objects\ring_s2.o"
 ".\objects\ring_s3.o"

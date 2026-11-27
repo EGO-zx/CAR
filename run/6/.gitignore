@@ -1,0 +1,7 @@
+# 构建产物与本地缓存
+mdk/Objects/
+mdk/Listings/
+mdk/*.log
+mdk/rt1064.uvguix.*
+tests/__pycache__/
+change_backups/

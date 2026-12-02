@@ -889,10 +889,10 @@ static uint8_t cross_pass_active, cross_rows, cross_cols;
 static uint8_t cross_upper_missing_frames;
 static uint8_t cross_completed_passes;
 
-/* 十字扫描降频：每 CROSS_SCAN_PERIOD 帧做一次"预筛 + 角点扫描"（默认 2 帧一次）。
+/* 十字扫描降频：每 CROSS_SCAN_PERIOD 帧做一次"预筛 + 角点扫描"（当前每帧扫描）。
  * 十字状态机本身仍然每帧推进，只是扫图这一步不每帧做，省主循环时间。
  * 置 1 = 恢复每帧扫描。 */
-#define CROSS_SCAN_PERIOD 2
+#define CROSS_SCAN_PERIOD 1
 static uint8_t cross_scan_skip;
 
 static void cross_reset_pass(void)

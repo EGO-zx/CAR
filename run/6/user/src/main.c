@@ -95,33 +95,16 @@ uint8_t right_line[MT9V03X_H];
 #error "Steering window must be inside the camera image"
 #endif
 
-// 丢线自救参数
-#define LOST_RECOVERY_ENABLE 1     // 0 = 关闭自救，回到原「保持上一指令」行为
-#define LOST_HOLD_FRAMES   1       // 丢线后先保持原舵角的帧数
-#define LOST_SEARCH_STEP   0.80f   // 之后每帧增加的搜索强度（越大越急）
-#define LOST_SEARCH_MAX    3.5f    // 搜索强度上限（相对正常增益）
-
 // 转向增益（固定值，校赛版不再做里程分段）
-#define STEER_GAIN 0.40f
-
-static uint16_t steer_lost_frames;
-static float steer_last_duty;
-static float steer_last_error;
-static uint8_t steer_have_last;
+#define STEER_GAIN 0.60f
 
 // 三角权重：中心行权重11，两端权重1；只累计有效行并重新归一化。
 // 双边实测和单边补线均参与；全段无效时返回0，保持上一舵机指令。
 static int control_rows, control_error;
-static int control_paired, control_single;   /* 控制窗口内：双边实测行数 / 单边补偿行数 */
-static int ctl_lost_left, ctl_lost_right;    /* 控制窗口内：左边界丢线行数 / 右边界丢线行数 */
 static int get_weighted_mid_error(float *error)
 {
     control_rows = 0;
     control_error = 0;
-    control_paired = 0;
-    control_single = 0;
-    ctl_lost_left = 0;
-    ctl_lost_right = 0;
     int weighted_error = 0;
     int weight_sum = 0;
     for (int row = STEER_LOOKAHEAD_ROW - STEER_WINDOW_RADIUS;
@@ -129,15 +112,7 @@ static int get_weighted_mid_error(float *error)
     {
         int distance = row - STEER_LOOKAHEAD_ROW;
         int weight;
-        if (img_line_valid[row]) 
-        {
-            /* 左右边界各自丢了多少行：自救方向要用，左右对称统计 */
-            if (!(img_edge_valid[row] & 1)) ++ctl_lost_left;
-            if (!(img_edge_valid[row] & 2)) ++ctl_lost_right;
-        }
         if (!img_line_valid[row]) continue;
-        if (img_edge_valid[row] == 3) ++control_paired;
-        else if (img_line_valid[row] == 1) ++control_single;
         if (distance < 0) distance = -distance;
         weight = STEER_WINDOW_RADIUS + 1 - distance;
         ++control_rows;
@@ -145,11 +120,6 @@ static int get_weighted_mid_error(float *error)
         weight_sum += weight;
     }
     if (weight_sum == 0) return 0;
-    /* 提前进入自救：双边实测不足 6 行、单边补偿超过 14 行时，中线已经以推算为主，
-     * 不等它彻底消失就先交给自救，避免“救晚了”。十字处理期间不启用。 */
-    if (ring_current_state() == 0 && cross_path_state == 0 &&
-        control_paired < 3 && control_single >= 18)
-        return 0;
     *error = (float)weighted_error / weight_sum;
     control_error = (int)*error;
     return 1;
@@ -304,15 +274,13 @@ int main(void)
     unsigned display_due = DISPLAY_FRAME_INTERVAL;
     while (1)
     {
-        /* C15(KEY1) → 一键复位：斑马线、十字、环岛、自救状态全部清零，舵机回中。 */
+        /* C15(KEY1) → 一键复位：斑马线、十字、环岛状态全部清零，舵机回中。 */
         if (key_get_state(KEY_1) != KEY_RELEASE)
         {
             key_clear_state(KEY_1);
             zebra_reset_counters();
             cross_reset_counters();
             ring_reset_all();
-            steer_lost_frames = 0;
-            steer_have_last = 0;
             enc_distance = 0.0f;
             pwm_set_duty(SERVO_MOTOR_PWM, SERVO_MOTOR_DUTY(servo_motor_duty_middle));
         }
@@ -350,73 +318,17 @@ int main(void)
                           left_line, mid_line, right_line);
             zebra_race_update(zebra_eligible);
 
-            // 使用一段有效中线的加权偏差；全段无效时进入自救。
+            // 使用一段有效中线的加权偏差；全段无效时保持上一舵机指令。
             float mid_err;
             /* State 4 also steers from its valid island-based midline. */
             if (get_weighted_mid_error(&mid_err))
             {
-                steer_lost_frames = 0;
-                steer_last_error = mid_err;
                 //舵机根据误差乘以系数打角
                 float tmp_duty = servo_motor_duty_middle - mid_err * STEER_GAIN * SERVO_DIR;
                 // 限幅
                 tmp_duty = MAX(tmp_duty,MIN(SERVO_MOTOR_L_MAX,SERVO_MOTOR_R_MAX));
                 tmp_duty = MIN(tmp_duty,MAX(SERVO_MOTOR_L_MAX,SERVO_MOTOR_R_MAX));
                 pwm_set_duty(SERVO_MOTOR_PWM, SERVO_MOTOR_DUTY(tmp_duty));
-                steer_last_duty = tmp_duty;
-                steer_have_last = 1;
-            }
-            else
-            {
-#if LOST_RECOVERY_ENABLE
-                /* 丢线自救：先保持原舵角，再沿最后看到线的方向逐步加大打角去搜线。 */
-                if (!steer_have_last)
-                {
-                    pwm_set_duty(SERVO_MOTOR_PWM, SERVO_MOTOR_DUTY(servo_motor_duty_middle));
-                }
-                else if (steer_lost_frames < LOST_HOLD_FRAMES)
-                {
-                    ++steer_lost_frames;
-                    pwm_set_duty(SERVO_MOTOR_PWM, SERVO_MOTOR_DUTY(steer_last_duty));
-                }
-                else if (cross_path_state != 0)
-                {
-                    /* 十字处理期间只保持，避免干扰十字补线。 */
-                    ++steer_lost_frames;
-                    pwm_set_duty(SERVO_MOTOR_PWM, SERVO_MOTOR_DUTY(steer_last_duty));
-                }
-                else
-                {
-                    /* 其余所有位置（含普通巡线、发卡弯）：沿最后方向逐帧加大打角找线。 */
-                    ++steer_lost_frames;
-                    /* 方向按"哪一侧丢线"决定（左右对称），幅度沿用最后一帧的真实误差：
-                     *   只有左边界丢 → 往左；只有右边界丢 → 往右；两侧都丢 → 沿用最后方向
-                     * 注意幅度必须用像素量级，不能只给 ±1 的方向值。 */
-                    float mag = steer_last_error;
-                    if (mag < 0.f) mag = -mag;
-                    if (mag < 2.f) mag = 2.f;
-                    float dir;
-                    if (ctl_lost_left > ctl_lost_right + 3)       dir =  mag;
-                    else if (ctl_lost_right > ctl_lost_left + 3)  dir = -mag;
-                    else
-                    {
-                        dir = steer_last_error;
-                        if (dir > -2.f && dir < 2.f) dir = (dir >= 0.f) ? 2.f : -2.f;
-                    }
-                    float amp = 1.0f + LOST_SEARCH_STEP *
-                                (float)(steer_lost_frames - LOST_HOLD_FRAMES);
-                    if (amp > LOST_SEARCH_MAX) amp = LOST_SEARCH_MAX;
-                    float tmp_duty = servo_motor_duty_middle - dir * amp * 0.6f * SERVO_DIR;
-                    tmp_duty = MAX(tmp_duty,MIN(SERVO_MOTOR_L_MAX,SERVO_MOTOR_R_MAX));
-                    tmp_duty = MIN(tmp_duty,MAX(SERVO_MOTOR_L_MAX,SERVO_MOTOR_R_MAX));
-                    pwm_set_duty(SERVO_MOTOR_PWM, SERVO_MOTOR_DUTY(tmp_duty));
-                    steer_last_duty = tmp_duty;
-                }
-#else
-                /* 关闭自救：完全保持上一舵角，和队友原版一致。 */
-                if (steer_have_last)
-                    pwm_set_duty(SERVO_MOTOR_PWM, SERVO_MOTOR_DUTY(steer_last_duty));
-#endif
             }
 						//float mid_err = (MT9V03X_W/2) - mid_line[MT9V03X_H-MT9V03X_H/4];
 						// 方向PD控制

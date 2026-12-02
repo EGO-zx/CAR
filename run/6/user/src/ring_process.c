@@ -267,12 +267,14 @@ void track_special_process(const uint8_t *image,uint8_t rows,uint8_t cols,
          * 有时再补一个右下（mask 11）；这类缺角的组合不是十字，
          * 不能因此屏蔽环岛入口。真正的十字四个角齐全（mask 15）。 */
         {
-            int cm = img_cross.corner_mask;
-            int left_side  = cm & 0x05;         /* 左上 | 左下 */
-            int right_side = cm & 0x0A;         /* 右上 | 右下 */
-            int lower_both = (cm & 0x0C) == 0x0C; /* 左下 且 右下 */
-            int cross_like = (left_side && right_side && lower_both) ? 1 : 0;
-            if(cross_path_state==0 && !img_cross.detected && !cross_like){
+            // 暂时关闭十字候选保护；恢复时取消下面原逻辑的注释。
+            // int cm = img_cross.corner_mask;
+            // int left_side  = cm & 0x05;         /* 左上 | 左下 */
+            // int right_side = cm & 0x0A;         /* 右上 | 右下 */
+            // int lower_both = (cm & 0x0C) == 0x0C; /* 左下 且 右下 */
+            // int cross_like = (left_side && right_side && lower_both) ? 1 : 0;
+            // if(cross_path_state==0 && !img_cross.detected && !cross_like){
+            if(cross_path_state==0){
                 ring_s1_detect(image,rows,cols,left,right,img_edge_valid,&observation);
                 marks.upper=observation.upper; marks.middle=observation.middle; marks.lower=observation.lower;
                 ring_s1_enter(&ring,rows,cols,&observation);

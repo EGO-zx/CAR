@@ -59,4 +59,12 @@ float zebra_motor_target(float cruise_target);
 /* 复位斑马线计数与停车锁存；复位十字计数与当前通行状态 */
 void zebra_reset_counters(void);
 void cross_reset_counters(void);
+
+/* ==================== 边界曲率（判弯用） ====================
+ * 对【实测边界】做二次拟合，取曲率 |a|：与车的横向偏移、角度无关，
+ * 直道 ≈ 0，弯道明显不为 0。
+ * 不用中线：中线可能是"单边 + 半宽"补出来的直线，曲率没有物理意义。 */
+#define LANE_CURVE_MIN_ROWS   20    /* 有效点少于这个数不下结论 */
+float edge_curvature(const uint8_t *line, int ok_bit,
+                     int rows, int cols, int y_lo, int y_hi, int *ok);
 #endif

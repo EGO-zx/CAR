@@ -17,6 +17,7 @@
 
 #include "img_process.h"
 #include "string.h"
+#include <math.h>
 
 /* 7条黑条斑马线：原始二值图检测，不改边界、中线或控制。
  * 6条可见时要求更多支持行；不以固定跳变总数判定远近。
@@ -1022,4 +1023,44 @@ void cross_process(const uint8_t *image,uint8_t rows,uint8_t cols,
         else if(flags || (y>=control_first && y<=control_last && cross_path_state==4))
             img_line_valid[y]=0;
     }
+}
+
+/* ==================== 边界曲率（判弯用） ====================
+ * 对一条【实测边界】做二次拟合 x(y) = a*y² + b*y + c，取 |a|：
+ *   b = 斜率 → 车相对边界的角度（斜着跑也会大）
+ *   a = 曲率 → 这条边界"弯不弯"，与车的偏移/角度无关
+ * 只看实测边界（img_edge_valid 对应位），绝不用补出来的中线：
+ * 中线可能是"单边 + 半宽"补出来的直线，它的曲率没有物理意义。
+ * 有效点不够或方程病态时返回 0，调用方应保持上一次档位。 */
+float edge_curvature(const uint8_t *line, int ok_bit,
+                     int rows, int cols, int y_lo, int y_hi, int *ok)
+{
+    double s0=0,s1=0,s2=0,s3=0,s4=0,t0=0,t1=0,t2=0;
+    double yc, det, a;
+    int n=0;
+    if(ok)*ok=0;
+    if(!line)return 0.0f;
+    if(y_hi>rows-1)y_hi=rows-1;
+    if(y_lo<0)y_lo=0;
+    if(y_hi-y_lo+1<LANE_CURVE_MIN_ROWS)return 0.0f;
+    yc=0.5*(y_lo+y_hi);                 /* 以区间中点为中心，改善数值条件 */
+    for(int y=y_lo;y<=y_hi;++y){
+        double yy,x;
+        if(!(img_edge_valid[y]&ok_bit))continue;   /* 只用实测边界 */
+        if(line[y]>=cols)continue;
+        x=(double)line[y];
+        yy=(double)y-yc;
+        s0+=1.0; s1+=yy; s2+=yy*yy; s3+=yy*yy*yy; s4+=yy*yy*yy*yy;
+        t0+=x; t1+=x*yy; t2+=x*yy*yy;
+        ++n;
+    }
+    if(n<LANE_CURVE_MIN_ROWS)return 0.0f;
+    /* 解 3x3 正规方程（克莱姆法则），只需要 a */
+    det = s0*(s2*s4-s3*s3) - s1*(s1*s4-s3*s2) + s2*(s1*s3-s2*s2);
+    if(det<1e-6 && det>-1e-6)return 0.0f;
+    a = ( s0*(s2*t2-s3*t1) - s1*(s1*t2-s3*t0) + t0*(s1*s3-s2*s2) ) / det;
+    if(ok)*ok=1;
+    /* 返回【带符号】曲率：符号表示弯的方向，供转向前馈用；
+     * 判弯时调用方取绝对值。 */
+    return (float)a;
 }

@@ -37,8 +37,17 @@
 #include "isr.h"
 #include "main.h"
 
-int16 encoder_data_1 = 0;
-int16 encoder_data_2 = 0;
+#define MOTOR_DIFF_MAX_REDUCTION 0.06f  // 内轮最大降速比例，0 关闭差速
+#define MOTOR_DIFF_RISE_PER_TICK 0.01f  // 每 10 ms 最多增加的降速比例
+#define MOTOR_DIFF_DEADBAND_DEG   2.0f  // 舵角死区，单位：度
+#define MOTOR_DIFF_FULL_DEG      15.0f  // 达到最大降速的舵角，单位：度
+
+/* High/low words: left/right PWM. Bit 31 marks reverse braking. */
+volatile uint32 motor_pwm_snapshot;
+volatile uint32 motor_sample_id;
+volatile int motor_target_display;
+volatile int16 encoder_data_1 = 0;
+volatile int16 encoder_data_2 = 0;
 int16 encoder_data_3 = 0;
 int16 encoder_data_4 = 0;
 
@@ -47,6 +56,29 @@ volatile float enc_distance = 0.0f;
 
 /* 斑马线反向制动的计时（10 ms 一拍） */
 static uint8_t zebra_brake_ticks = 0;
+static float motor_diff_reduction; // 正值减左轮，负值减右轮
+
+static float motor_diff_update(float steer)
+{
+    float angle = steer < 0.0f ? -steer : steer;
+    if (angle <= MOTOR_DIFF_DEADBAND_DEG)
+        return motor_diff_reduction = 0.0f;
+
+    float fraction = (angle - MOTOR_DIFF_DEADBAND_DEG) /
+                     (MOTOR_DIFF_FULL_DEG - MOTOR_DIFF_DEADBAND_DEG);
+    float desired = MIN(fraction, 1.0f) * MOTOR_DIFF_MAX_REDUCTION;
+    if (steer < 0.0f) desired = -desired;
+
+    if (desired * motor_diff_reduction < 0.0f)
+        return motor_diff_reduction = 0.0f; // 换向当拍两轮同速
+
+    float current = motor_diff_reduction < 0.0f ? -motor_diff_reduction : motor_diff_reduction;
+    if (desired > current + MOTOR_DIFF_RISE_PER_TICK)
+        desired = current + MOTOR_DIFF_RISE_PER_TICK;
+    if (desired < -current - MOTOR_DIFF_RISE_PER_TICK)
+        desired = -current - MOTOR_DIFF_RISE_PER_TICK;
+    return motor_diff_reduction = desired;
+}
 
 
 
@@ -67,9 +99,9 @@ void PIT_IRQHandler(void)
     {
         key_scanner();   /* 10 ms 扫描一次按键（key_init(10)） */
         // 获取编码器读数
-        encoder_data_1 = -encoder_get_count(ENCODER_1); // 获取编码器计数
+        encoder_data_1 = +encoder_get_count(ENCODER_1); // 获取编码器计数
         encoder_clear_count(ENCODER_1);                // 清空编码器计数
-        encoder_data_2 = +encoder_get_count(ENCODER_2);
+        encoder_data_2 = -encoder_get_count(ENCODER_2);
         encoder_clear_count(ENCODER_2);
         {
             float d1 = (float)encoder_data_1, d2 = (float)encoder_data_2;
@@ -84,6 +116,8 @@ void PIT_IRQHandler(void)
         }
 
         float target = zebra_motor_target(speed_target);
+        float differential = target > 0.0f && !zebra_stop_requested
+            ? motor_diff_update(motor_diff_steer) : motor_diff_update(0.0f);
         if (target <= 0.0f)
         {
             /* 斑马线停车：反向制动，最多 200 ms。
@@ -114,12 +148,14 @@ void PIT_IRQHandler(void)
                     MOTOR2_FORWARD_DIR_LEVEL == GPIO_HIGH ? GPIO_LOW : GPIO_HIGH);
                 pwm_set_duty(MOTOR1_PWM, b1);
                 pwm_set_duty(MOTOR2_PWM, b2);
+                motor_pwm_snapshot = 0x80000000u | ((uint32)b1 << 16) | (uint32)b2;
                 ++zebra_brake_ticks;
             }
             else
             {
                 pwm_set_duty(MOTOR1_PWM, 0);
                 pwm_set_duty(MOTOR2_PWM, 0);
+                motor_pwm_snapshot = 0u;
             }
         }
         else
@@ -128,19 +164,24 @@ void PIT_IRQHandler(void)
             // 编码器值即为速度值
             speed_real = encoder_data_1;
             // PID更新
-            speed_pwm = PidLocCtrl(&speed_pid_l, target - speed_real, 1.f);
+            float left_target = target * (1.0f - MAX(differential, 0.0f));
+            speed_pwm = PidIncCtrl(&speed_pid_l, left_target - speed_real, 1.f);
             // 只考虑一个方向转动
             pwm_set_duty(MOTOR1_PWM, MAX(speed_pwm, 0));
             gpio_set_level(MOTOR1_DIR, MOTOR1_FORWARD_DIR_LEVEL);
             // 编码器值即为速度值
             speed_real = encoder_data_2;
             // PID更新
-            speed_pwm = PidLocCtrl(&speed_pid_r, target - speed_real, 1.f);
+            float right_target = target * (1.0f + MIN(differential, 0.0f));
+            speed_pwm = PidIncCtrl(&speed_pid_r, right_target - speed_real, 1.f);
             // 只考虑一个方向转动
             pwm_set_duty(MOTOR2_PWM, MAX(speed_pwm, 0));
+            motor_pwm_snapshot = ((uint32)speed_pid_l.out << 16) | (uint32)speed_pid_r.out;
             gpio_set_level(MOTOR2_DIR, MOTOR2_FORWARD_DIR_LEVEL);
         }
 
+        motor_target_display = (int)target;
+        ++motor_sample_id;
         pit_flag_clear(PIT_CH0);
     }
 

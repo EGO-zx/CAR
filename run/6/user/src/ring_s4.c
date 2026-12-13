@@ -55,6 +55,8 @@ static s1_point_t search_upper(const uint8_t *image,int rows,int cols,
     int first_x = right_side ? (cols/4) : 6;
     int last_x  = right_side ? (cols-7) : (cols*3/4);
     int first_y=4,last_y=limit-1;
+    int first_detection=!tracking && !previous.valid;
+    if(first_detection && last_y>=rows/2)last_y=rows/2-1;
     if(tracking && previous.valid){
         first_x=previous.x-S2_TRACK_RANGE-4;
         last_x=previous.x+S2_TRACK_RANGE+4;
@@ -87,6 +89,7 @@ static s1_point_t search_upper(const uint8_t *image,int rows,int cols,
             if(!image[ref*cols+x])ref=y+1;
             s1_point_t measured=ring_find_upper(image,rows,cols,ref,x-4,x+4);
             if(!measured.valid || measured.y<y-3 || measured.y>y+3)continue;
+            if(first_detection && measured.y>=rows/2)continue;
             int below=measured.y+1;
             if(lane_left[below]<0 || measured.x<lane_left[below] || measured.x>lane_right[below])continue;
             if(!previous.valid){*candidate=seed;return measured;}
@@ -103,99 +106,158 @@ static s1_point_t search_upper(const uint8_t *image,int rows,int cols,
     return best;
 }
 
-/* B->A is a virtual right boundary. Below A use the connected measured
- * right shoulder; never extrapolate the bridge into the near field. */
-void ring_s4_bridge_apply(const uint8_t *image,int rows,int cols,s1_point_t shoulder,
-    const uint8_t *left,const uint8_t *right,const uint8_t *flags,const uint16_t *width,
+/* The virtual boundary covers only the anchor-to-shoulder segment. */
+static void apply_exit_bridge(const uint8_t *image,int rows,int cols,s1_point_t shoulder,
+    const uint16_t *width,
     uint8_t *mid,uint8_t *valid,s1_point_t *anchor)
 {
     if(anchor)memset(anchor,0,sizeof(*anchor));
     if(!valid || rows<1 || rows>256)return;
     int16_t ll[256],rr[256];
-    if(!image || !mid || !left || !right || !flags || !width || !anchor || cols<32 || cols>256 ||
+    if(!image || !mid || !width || !anchor || cols<32 || cols>256 ||
        !shoulder.valid || shoulder.x<3 || shoulder.x>=cols ||
        shoulder.y<8 || shoulder.y>=rows){memset(valid,0,(unsigned)rows);return;}
     approach_spans(image,rows,cols,mid,valid,ll,rr);
     memset(valid,0,(unsigned)rows);
-    /* 左环从左边 10% 列拉线；右环对称，从右边 10% 列拉线 */
-    int bx = (g_ring_side<0) ? (cols-1-cols*S4_ANCHOR_X_PERCENT/100)
-                             : (cols*S4_ANCHOR_X_PERCENT/100);
-    int ys[5],count=0;
-    if(g_ring_side<0){ if(bx<=shoulder.x || bx+2>=cols)return; }
-    else if(bx<3 || bx+2>=shoulder.x)return;
-    for(int x=bx-2;x<=bx+2;++x){
-        /* Only a boundary above the connected driving white region qualifies. */
-        for(int y=shoulder.y-S4_BRIDGE_MIN_HEIGHT;y>=3;--y){
-            if(y+3>=rows || ll[y+1]<0 || x<ll[y+1] || x>rr[y+1])continue;
-            if(image[y*cols+x] || image[(y-1)*cols+x] || image[(y-2)*cols+x] ||
-               !image[(y+1)*cols+x] || !image[(y+2)*cols+x] || !image[(y+3)*cols+x])continue;
-            ys[count++]=y;break;
-        }
+    /* Use the black-to-white transition at the image edge. */
+    int bx=g_ring_side<0?cols-1:0;
+    int by=-1;
+    if((g_ring_side<0 && bx<=shoulder.x) ||
+       (g_ring_side>=0 && bx>=shoulder.x))return;
+    for(int y=shoulder.y-S4_BRIDGE_MIN_HEIGHT;y>=2;--y){
+        if(y+3>=rows || ll[y+1]<0 || bx<ll[y+1] || bx>rr[y+1])continue;
+        if(image[y*cols+bx] || image[(y-1)*cols+bx] || image[(y-2)*cols+bx] ||
+           !image[(y+1)*cols+bx] || !image[(y+2)*cols+bx] || !image[(y+3)*cols+bx])continue;
+        by=y;
+        break;
     }
-    if(count<3)return;
-    for(int i=1;i<count;++i)for(int j=i;j>0 && ys[j]<ys[j-1];--j){
-        int t=ys[j];ys[j]=ys[j-1];ys[j-1]=t;
-    }
-    int by=ys[count/2],support=0;
-    for(int i=0;i<count;++i)if(ys[i]>=by-3 && ys[i]<=by+3)++support;
-    if(support<3)return;
-    /* Keep the center-column endpoint measured, rather than inventing a point. */
-    int measured=-1;
-    for(int y=by-3;y<=by+3;++y){
-        if(y<2 || y+3>=rows || y>shoulder.y-S4_BRIDGE_MIN_HEIGHT)continue;
-        if(ll[y+1]<0 || bx<ll[y+1] || bx>rr[y+1])continue;
-        if(!image[y*cols+bx] && !image[(y-1)*cols+bx] && !image[(y-2)*cols+bx] &&
-           image[(y+1)*cols+bx] && image[(y+2)*cols+bx] && image[(y+3)*cols+bx]){measured=y;break;}
-    }
-    if(measured<0)return;
-    by=measured;
-    /* 连线必须整段落在白色走廊内（左环从锚点列向右连到肩点，右环从肩点向右连到锚点列） */
-    if(g_ring_side<0){
-        for(int x=shoulder.x+1;x<bx;++x){
-            int y=by+((shoulder.y-by)*(x-bx)+shoulder.x-bx+1)/(shoulder.x-bx);
-            if(!image[y*cols+x] || ll[y]<0 || x<ll[y] || x>rr[y])return;
+    if(by<0)return;
+    /* 最多容忍两个不相邻的坏点，且向赛道内侧一像素须仍在白区。 */
+    int direction=shoulder.x>bx?1:-1;
+    int span=(shoulder.x-bx)*direction;
+    int bad_points=0,previous_bad=0;
+    for(int step=1;step<span;++step){
+        int x=bx+step*direction;
+        int y=by+((shoulder.y-by)*step+span-1)/span;
+        int bad=ll[y]<0 || x<ll[y] || x>rr[y] || !image[y*cols+x];
+        if(bad){
+            int inside=x-direction;
+            if(previous_bad || ++bad_points>2 || ll[y]<0 ||
+               inside<ll[y] || inside>rr[y] || !image[y*cols+inside])return;
         }
-    }else{
-        for(int x=bx+1;x<shoulder.x;++x){
-            int y=by+((shoulder.y-by)*(x-bx)+shoulder.x-bx-1)/(shoulder.x-bx);
-            if(!image[y*cols+x] || ll[y]<0 || x<ll[y] || x>rr[y])return;
-        }
+        previous_bad=bad;
     }
     *anchor=(s1_point_t){bx,by,1};
-    for(int y=by+1;y<rows;++y){
-        int r;
-        if(y<=shoulder.y){
-            r=bx+(shoulder.x-bx)*(y-by)/(shoulder.y-by);
-        }else if(g_ring_side<0){
-            /* 右侧环岛：用左侧实测边界 + 半宽补线 */
-            int l;
-            if(!(flags[y]&1) || ll[y]<0 || left[y]!=ll[y]-1)continue;
-            l=left[y];
-            int m=l+width[y]/2;
-            if(width[y]<6 || width[y]>cols*2 || m<0 || m>=cols ||
-               ll[y]<0 || m<ll[y] || m>rr[y])continue;
-            int clear=1;
-            for(int x=l+1;x<=m;++x)if(!image[y*cols+x]){clear=0;break;}
-            if(clear){mid[y]=(uint8_t)m;valid[y]=6;}
-            continue;
-        }else{
-            if(!(flags[y]&2) || rr[y]<0 || right[y]!=rr[y]+1)continue;
-            r=right[y];
-        }
-        /* 桥线的性质随方向不同：左环的桥线是"右边界"（中线在它左边），
-         * 右环的桥线是"左边界"（中线在它右边）。原来无条件写 r - width/2，
-         * 右环时中线会落到边界外侧，车就会直接撞上这条边界。 */
-        int m = (g_ring_side<0) ? (r + width[y]/2) : (r - width[y]/2);
+    int inward=g_ring_side<0?1:-1;
+    for(int y=by+1;y<=shoulder.y;++y){
+        int boundary=bx+(shoulder.x-bx)*(y-by)/(shoulder.y-by);
+        int m=boundary+inward*(width[y]/2);
         if(width[y]<6 || width[y]>cols*2 || m<0 || m>=cols ||
            ll[y]<0 || m<ll[y] || m>rr[y])continue;
         int clear=1;
-        if(g_ring_side<0){
-            for(int x=r+1;x<=m;++x)if(!image[y*cols+x]){clear=0;break;}
-        }else{
-            for(int x=m;x<r;++x)if(!image[y*cols+x]){clear=0;break;}
-        }
+        for(int x=boundary+inward;x!=m+inward;x+=inward)
+            if(!image[y*cols+x]){clear=0;break;}
         if(clear){mid[y]=(uint8_t)m;valid[y]=6;}
     }
+}
+
+/* 临时图像纵向半宽，俯视标定后替换。 */
+#define S4_UPPER_HALF_WIDTH 35
+
+/* Find an upper edge near the previous measurement, with white below it. */
+static int upper_edge_at(const uint8_t *image,int rows,int cols,int x,int y,int radius)
+{
+    for(int d=0;d<=radius;++d){
+        for(int sign=-1;sign<=1;sign+=2){
+            int row=y+sign*d;
+            if(row<2 || row+3>=rows)continue;
+            if(!image[row*cols+x] && !image[(row-1)*cols+x] &&
+               !image[(row-2)*cols+x] && image[(row+1)*cols+x] &&
+               image[(row+2)*cols+x] && image[(row+3)*cols+x])return row;
+        }
+    }
+    return -1;
+}
+
+static void apply_upper_boundary(const uint8_t *image,int rows,int cols,
+    s1_point_t anchor,s1_point_t *previous,uint8_t *mid,uint8_t *valid)
+{
+    enum { TRACE_LENGTH=24, SEARCH_X=6, SEARCH_Y=8, MIN_POINTS=4 };
+    int exit_direction=g_ring_side<0?1:-1;
+    s1_point_t reference=anchor.valid?anchor:*previous;
+    if(!reference.valid)return;
+
+    int seed_x=-1,seed_y=-1,best_score=cols+rows;
+    int search_x=anchor.valid?0:SEARCH_X;
+    for(int dx=-search_x;dx<=search_x;++dx){
+        int x=reference.x+dx;
+        if(x<0 || x>=cols)continue;
+        int y=upper_edge_at(image,rows,cols,x,reference.y,SEARCH_Y);
+        if(y<0)continue;
+        int score=2*(dx<0?-dx:dx)+2*(y<reference.y?reference.y-y:y-reference.y);
+        if(dx*exit_direction<0)++score;
+        if(score<best_score){seed_x=x;seed_y=y;best_score=score;}
+    }
+    if(seed_x<0)return;
+
+    int16_t edge[256];
+    for(int x=0;x<cols;++x)edge[x]=-1;
+    edge[seed_x]=(int16_t)seed_y;
+    int points=1;
+    int preferred=anchor.valid?-exit_direction:exit_direction;
+    for(int direction=preferred;;direction=-direction){
+        int y=seed_y;
+        for(int step=1;step<=TRACE_LENGTH;++step){
+            int x=seed_x+direction*step;
+            if(x<0 || x>=cols)break;
+            y=upper_edge_at(image,rows,cols,x,y,3);
+            if(y<0)break;
+            edge[x]=(int16_t)y;
+            ++points;
+        }
+        if(direction!=preferred || anchor.valid)break;
+    }
+    if(points<MIN_POINTS)return;
+
+    /* Follow the nearby part of this edge in the exit direction. */
+    int next_x=seed_x;
+    for(int step=1;step<=3;++step){
+        int x=seed_x+exit_direction*step;
+        if(x<0 || x>=cols || edge[x]<0)break;
+        next_x=x;
+    }
+    *previous=(s1_point_t){(int16_t)next_x,edge[next_x],1};
+
+    uint16_t x_sum[256]={0},count[256]={0};
+    for(int x=0;x<cols;++x){
+        if(edge[x]<0)continue;
+        int center=edge[x]+S4_UPPER_HALF_WIDTH;
+        if(center>=rows)continue;
+        int y=edge[x]+1;
+        while(y<=center && image[y*cols+x])++y;
+        if(y<=center)continue;
+        x_sum[center]+=(uint16_t)x;
+        ++count[center];
+    }
+    for(int y=0;y<rows;++y){
+        if(!count[y] || valid[y])continue;
+        int center=x_sum[y]/count[y];
+        if(image[y*cols+center]){
+            mid[y]=(uint8_t)center;
+            valid[y]=6;
+        }
+    }
+}
+
+void ring_s4_bridge_apply(const uint8_t *image,int rows,int cols,s1_point_t shoulder,
+    const uint16_t *width,
+    uint8_t *mid,uint8_t *valid,s1_point_t *anchor,s1_point_t *upper_edge)
+{
+    apply_exit_bridge(image,rows,cols,shoulder,width,mid,valid,anchor);
+    if(!image || !mid || !valid || !anchor || !upper_edge ||
+       rows<1 || rows>256 || cols<1 || cols>256)return;
+
+    apply_upper_boundary(image,rows,cols,*anchor,upper_edge,mid,valid);
 }
 
 void ring_s4_s5_process(s4_search_t *search,uint8_t *state,
@@ -209,6 +271,7 @@ void ring_s4_s5_process(s4_search_t *search,uint8_t *state,
         memset(search,0,sizeof(*search));
         return;
     }
+    int entering_s5=0;
     if(*state==RING_STATE_4){
         if(rows!=search->rows || cols!=search->cols){
             memset(search,0,sizeof(*search));
@@ -225,6 +288,7 @@ void ring_s4_s5_process(s4_search_t *search,uint8_t *state,
                dy < -S2_TRACK_RANGE || dy>S2_TRACK_RANGE)search->matches=0;
             if(++search->matches>=S4_UPPER_CONFIRM_FRAMES){
                 *state=RING_STATE_5;
+                entering_s5=1;
                 search->last_upper=search->upper;
                 search->missing_frames=0;
             }
@@ -242,14 +306,22 @@ void ring_s4_s5_process(s4_search_t *search,uint8_t *state,
         search->missing_frames=0;
     }
     if(*state==RING_STATE_5){
-        if((search->upper.valid && search->upper.y>=rows-S5_BOTTOM_MARGIN) ||
-           search->missing_frames>=S5_MISSING_FRAMES){
+        if(!entering_s5 &&
+           ((search->upper.valid && search->upper.y>=rows-S5_BOTTOM_MARGIN) ||
+            search->missing_frames>=S5_MISSING_FRAMES)){
             *state=RING_STATE_NORMAL;
             memset(search,0,sizeof(*search));
             return; /* 本帧普通巡线已经生成中线，直接交还控制。 */
         }
-        ring_s1_apply(rows,cols,left,right,flags,width,mid,valid);
+        /* S5 uses only the measured outer edge of the exit road. */
+        uint8_t outer_flags[256]={0};
+        if(flags && rows>0 && rows<=256){
+            int outer_bit=g_ring_side<0?1:2;
+            for(int y=0;y<rows;++y)outer_flags[y]=flags[y]&outer_bit;
+        }
+        ring_s1_apply(rows,cols,left,right,outer_flags,width,mid,valid);
     }else{
-        ring_s4_bridge_apply(image,rows,cols,shoulder,left,right,flags,width,mid,valid,&search->anchor);
+        ring_s4_bridge_apply(image,rows,cols,shoulder,width,mid,valid,
+                             &search->anchor,&search->upper_edge);
     }
 }

@@ -1,10 +1,11 @@
 #include "pid.h"
 
 // 电机PID初始化参数
-float speed_KP = 50, speed_KI = 0.5,speed_KD = 0.0, speed_IMAX = 5000.0, speed_OUTMAX = 2000.0;
-float speed_target = 40.0;
-float speed_real = 0.0;
+float speed_KP = 10, speed_KI = 0.5,speed_KD = 0.0, speed_IMAX = 5000.0, speed_OUTMAX = 2400.0;
+float speed_target = 150.0;
+float speed_real = 0.0;   
 float speed_pwm = 0.0;
+
 
 pid_param_t speed_pid_l;  // 电机PID
 pid_param_t speed_pid_r;  // 电机PID
@@ -53,16 +54,21 @@ void Pid_Param_Init(pid_param_t * pid, float kp, float ki, float kd, float imax,
 *******************************************************************************/
 float PidLocCtrl(pid_param_t * pid, float error, float t)
 {
-    /* 累积误差 */
-    pid->integrator += error;
-
-    /* 误差限幅 */
-    pid->out_i = constrain_float(pid->integrator, -pid->imax, pid->imax);
-
+    float candidate = constrain_float(pid->integrator + error,
+                                      -pid->imax, pid->imax);
+    float candidate_out;
 
     pid->out_p = pid->kp * error;
-    pid->out_i = pid->ki * t * pid->integrator;
     pid->out_d = pid->kd/t * (error - pid->last_error);
+    candidate_out = pid->out_p + pid->ki * t * candidate + pid->out_d;
+
+    /* Forward drive clamps PWM to [0, outmax] in isr.c. Allow unwinding. */
+    if (!((candidate_out > pid->outmax && error > 0.0f) ||
+          (candidate_out < 0.0f && error < 0.0f)))
+    {
+        pid->integrator = candidate;
+    }
+    pid->out_i = pid->ki * t * pid->integrator;
 
     pid->last_error = error;
 
@@ -92,7 +98,7 @@ float PidIncCtrl(pid_param_t * pid, float error, float t)
 
     pid->out += pid->out_p + pid->out_i + pid->out_d;
 
-    pid->out = constrain_float(pid->out, -pid->outmax, pid->outmax);
+    pid->out = constrain_float(pid->out, 0.0f, pid->outmax);
     return pid->out;
 }
 

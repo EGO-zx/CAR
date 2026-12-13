@@ -118,6 +118,48 @@ static void measure_straight(int rows,const uint8_t *left,const uint8_t *right)
 /* Left opening ROI: left eighth of the image, bottom quarter. */
 static uint8_t opening_seen,closed_frames;
 
+static void s2_bridge_apply(const uint8_t *image,int rows,int cols,s1_point_t upper,
+                            const uint8_t *left,const uint8_t *right,uint8_t *mid)
+{
+    int bottom=rows-1;
+    int left_ring=g_ring_side>0;
+    int outer_bit=left_ring?2:1;
+    int inner_bit=left_ring?1:2;
+    const uint8_t *outer=left_ring?right:left;
+    const uint8_t *inner=left_ring?left:right;
+    uint8_t *draw=left_ring?cross_draw_right:cross_draw_left;
+
+    uint8_t fallback_mid[256],fallback_valid[256];
+    int fallback_ready=0;
+
+    int end=outer[bottom];
+    int inside=end+(left_ring?-1:1);
+    if(!upper.valid || upper.y<0 || upper.y>=bottom || upper.x<0 || upper.x>=cols ||
+       !(img_edge_valid[bottom]&outer_bit) || end>=cols || inside<0 || inside>=cols ||
+       image[bottom*cols+end] || !image[bottom*cols+inside]){
+        ring_s2_apply(image,rows,cols,&island,s1_bridge_width,mid,img_line_valid);
+        return;
+    }
+
+    for(int y=upper.y;y<=bottom;++y){
+        int boundary=upper.x+(end-upper.x)*(y-upper.y)/(bottom-upper.y);
+        draw[y]=(uint8_t)boundary;
+        cross_draw_flags[y]=(uint8_t)outer_bit;
+        int width=left_ring?boundary-inner[y]:inner[y]-boundary;
+        if(!(img_edge_valid[y]&inner_bit) || inner[y]>=cols){
+            if(!fallback_ready){
+                ring_s2_apply(image,rows,cols,&island,s1_bridge_width,fallback_mid,fallback_valid);
+                fallback_ready=1;
+            }
+            img_line_valid[y]=fallback_valid[y];
+            if(fallback_valid[y])mid[y]=fallback_mid[y];
+        }else if(width>=S1_MIN_WIDTH){
+            mid[y]=(uint8_t)((boundary+inner[y])/2);
+            img_line_valid[y]=5;
+        }
+    }
+}
+
 static int opening_closed(const uint8_t *image,int rows,int cols)
 {
     int white_run=0;
@@ -238,6 +280,52 @@ static int side_precheck(const uint8_t *outer,const uint8_t *flags,int rows,
     if(worst>S1_LINE_RESIDUAL)return 0;
     return 100-worst;
 }
+
+/* 开口远侧的黑边可能被报告为左边界。仅在右边线稳定、
+ * 且一段实测赛道宽度从正常值突然增大时，屏蔽这段左边界。 */
+static int filter_left_opening(int rows,const uint8_t *left,const uint8_t *right,
+                               const uint8_t *raw,uint8_t *filtered)
+{
+    if(straight_samples<4 || rows<=S1_LAST_ROW)return 0;
+    enum { MIN_WIDENING=12, NORMAL_WIDTH_ERROR=6, TRANSITION_ROWS=3 };
+    int first=-1,changed=0;
+    memcpy(filtered,raw,(unsigned)rows);
+    for(int y=S1_FIRST_ROW;y<=S1_LAST_ROW+1;++y){
+        if(y<=S1_LAST_ROW && raw[y]==3 && fixed_width[y]>=S1_MIN_WIDTH){
+            int extra=(int)right[y]-left[y]-fixed_width[y];
+            if(extra>=MIN_WIDENING && extra>=fixed_width[y]/6){
+                if(first<0)first=y;
+                continue;
+            }
+        }
+        if(first<0)continue;
+        int start=first,end=y-1;
+        first=-1;
+        if(y-start<S1_LOST_ROWS)continue;
+
+        int abrupt=0;
+        for(int direction=-1;direction<=1 && !abrupt;direction+=2){
+            int edge=direction<0?start:end;
+            for(int d=1;d<=TRANSITION_ROWS;++d){
+                int near=edge+direction*d;
+                if(near<0 || near>=rows || raw[near]!=3 ||
+                   fixed_width[near]<S1_MIN_WIDTH)continue;
+                int error=(int)right[near]-left[near]-fixed_width[near];
+                int right_delta=(int)right[near]-right[edge];
+                if(error>=-NORMAL_WIDTH_ERROR && error<=NORMAL_WIDTH_ERROR &&
+                   right_delta>=-S1_RIGHT_STEP*d && right_delta<=S1_RIGHT_STEP*d){
+                    abrupt=1;
+                    break;
+                }
+            }
+        }
+        if(!abrupt)continue;
+        for(int row=start;row<=end;++row)filtered[row]&=(uint8_t)~1u;
+        changed=1;
+    }
+    return changed && side_precheck(right,filtered,rows,2,1)>0;
+}
+
 void track_special_process(const uint8_t *image,uint8_t rows,uint8_t cols,
     const uint8_t *left,uint8_t *mid,const uint8_t *right,
     uint8_t control_first,uint8_t control_last)
@@ -248,6 +336,8 @@ void track_special_process(const uint8_t *image,uint8_t rows,uint8_t cols,
     s1_result_t observation={0};
     const uint16_t *width=fixed_width;
     if(ring.state==0){
+        uint8_t entry_flags[256];
+        int left_opening=0;
         /* 方向判定：两侧各算一个质量分，谁高听谁的，左侧没有优先级；
          * 两侧都不像时保持上一次方向；连续 SIDE_CONFIRM_FRAMES 帧一致才真正切换。 */
         if(cross_path_state==0){
@@ -261,27 +351,27 @@ void track_special_process(const uint8_t *image,uint8_t rows,uint8_t cols,
             if(side_confirm >= SIDE_CONFIRM_FRAMES && g_ring_side != want)
                 g_ring_side = want;
         }
-        /* 十字优先：只有"像十字"时才跳过环岛识别。
-         * 判据：左右两侧各自都有角点，且**两个下角点都成立**。
-         * 原因：环岛入口上方白带两端都到头时会产生 左上+右上（mask 03），
-         * 有时再补一个右下（mask 11）；这类缺角的组合不是十字，
-         * 不能因此屏蔽环岛入口。真正的十字四个角齐全（mask 15）。 */
-        {
-            // 暂时关闭十字候选保护；恢复时取消下面原逻辑的注释。
-            // int cm = img_cross.corner_mask;
-            // int left_side  = cm & 0x05;         /* 左上 | 左下 */
-            // int right_side = cm & 0x0A;         /* 右上 | 右下 */
-            // int lower_both = (cm & 0x0C) == 0x0C; /* 左下 且 右下 */
-            // int cross_like = (left_side && right_side && lower_both) ? 1 : 0;
-            // if(cross_path_state==0 && !img_cross.detected && !cross_like){
-            if(cross_path_state==0){
-                ring_s1_detect(image,rows,cols,left,right,img_edge_valid,&observation);
-                marks.upper=observation.upper; marks.middle=observation.middle; marks.lower=observation.lower;
-                ring_s1_enter(&ring,rows,cols,&observation);
-            }
+        /* 已进入十字时暂不识别环岛入口。 */
+        if(cross_path_state==0){
+            if(g_ring_side>0)
+                left_opening=filter_left_opening(rows,left,right,img_edge_valid,entry_flags);
+            ring_s1_detect(image,rows,cols,left,right,
+                           left_opening?entry_flags:img_edge_valid,&observation);
+            marks.upper=observation.upper; marks.middle=observation.middle; marks.lower=observation.lower;
+            ring_s1_enter(&ring,rows,cols,&observation);
         }
         if(ring.state==0){
             cross_process(image,rows,cols,left,mid,right,control_first,control_last);
+            if(!cross_path_state && left_opening){
+                for(int y=S1_FIRST_ROW;y<=S1_LAST_ROW;++y){
+                    if(entry_flags[y]==img_edge_valid[y])continue;
+                    int center=(int)right[y]-fixed_width[y]/2;
+                    if(center<0 || center>=cols || !image[y*cols+center])continue;
+                    img_edge_valid[y]=entry_flags[y];
+                    mid[y]=(uint8_t)center;
+                    img_line_valid[y]=1;
+                }
+            }
             if(!cross_path_state && !observation.preidentified)measure_straight(rows,left,right);
             else if(straight_samples<4)straight_samples=0;
             return;
@@ -329,15 +419,17 @@ void track_special_process(const uint8_t *image,uint8_t rows,uint8_t cols,
 
     switch(ring.state){
     case 1: s1_bridge_apply(rows,cols,&observation,left,right,mid);break;
-    case 2:
+    case 2: s2_bridge_apply(image,rows,cols,observation.upper,left,right,mid);break;
     case 3:
-        ring_s2_apply(image,rows,cols,&island,s1_bridge_width,mid,img_line_valid);
+        /* Keep the ordinary centerline computed before special-track processing. */
         break;
     case RING_STATE_4:
     case RING_STATE_5:
         if(entering_four){
-            ring_s4_bridge_apply(image,rows,cols,marks.shoulder,left,right,img_edge_valid,
-                                 width,mid,img_line_valid,&search.anchor);
+            search.rows=rows;
+            search.cols=cols;
+            ring_s4_bridge_apply(image,rows,cols,marks.shoulder,
+                                 width,mid,img_line_valid,&search.anchor,&search.upper_edge);
             marks.anchor=search.anchor;
             break;
         }

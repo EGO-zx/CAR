@@ -3,7 +3,7 @@
 #include <stdint.h>
 #include "ring_s2.h"
 #define RING_STATE_4 4u
-#define S3_EXIT_CONFIRM_FRAMES 3
+#define S3_EXIT_CONFIRM_FRAMES 2
 #define S3_T_ARM_MIN 8
 #define S3_T_STEM_ROWS 8
 #define S3_T_BAR_ROWS 3
@@ -31,12 +31,4 @@ void ring_s3_exit_reset(s3_exit_tracker_t *tracker);
 int ring_s3_exit_update(s3_exit_tracker_t *tracker,uint8_t current_state,
     const uint8_t *image,int rows,int cols,int seed_x,int seed_row,
     s3_exit_result_t *result);
-/* 进入状态4后每帧调用，包括从状态3切换的当帧。
- * 使用本帧ring_s2_detect确认的左侧黑色内岛右轮廓+宽度/2。
- * 右路肩拐点仅触发切换，不参与补线；不能传普通left数组替代内岛。
- * 内岛跟踪必须在状态3期间持续更新；失去内岛则中线无效。
- * 有效标记沿用5（内岛单边重建），不重新定义内岛识别算法。 */
-void ring_s3_exit_apply(const uint8_t *image,int rows,int cols,
-    const s2_result_t *island,const uint16_t *track_width,
-    uint8_t *mid,uint8_t *valid);
 #endif

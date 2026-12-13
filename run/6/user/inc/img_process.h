@@ -64,7 +64,10 @@ void cross_reset_counters(void);
  * 对【实测边界】做二次拟合，取曲率 |a|：与车的横向偏移、角度无关，
  * 直道 ≈ 0，弯道明显不为 0。
  * 不用中线：中线可能是"单边 + 半宽"补出来的直线，曲率没有物理意义。 */
-#define LANE_CURVE_MIN_ROWS   20    /* 有效点少于这个数不下结论 */
+#define LANE_CURVE_MIN_ROWS   10    /* 有效点少于这个数不下结论（放宽后弯道剛露头就能算曲率） */
 float edge_curvature(const uint8_t *line, int ok_bit,
                      int rows, int cols, int y_lo, int y_hi, int *ok);
+/* 完整拟合结果：x = a*dy² + b*dy + c，dy = y − 0.5*(y_lo+y_hi)；供屏幕画拟合曲线 */
+int edge_fit(const uint8_t *line, int ok_bit, int rows, int cols,
+             int y_lo, int y_hi, float *a, float *b, float *c);
 #endif

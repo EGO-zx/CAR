@@ -1,4 +1,8 @@
 #include "ring_process.h"
+/* 红砖检测仍在调试，暂时关闭。
+#include "brick_detect.h"
+static brick_mark_t brick_mark;
+*/
 #include "ring_s3_exit.h"
 #include "main.h" // 所有引脚信息更改在main.h里改宏
 #include "isr.h"  // 需要 zf_common 的 int16 定义，必须放在 main.h 之后
@@ -32,6 +36,7 @@
 
 // 舵机动作角度中值
 const float servo_motor_duty_middle = (SERVO_MOTOR_R_MAX + SERVO_MOTOR_L_MAX) / 2.f;
+volatile float motor_diff_steer;
 
 //float dir_kp = 0.5;      // 方向比例，原来的0.5搬到这里
 //float dir_kd = 0.8;      // 方向微分，新增的
@@ -95,45 +100,96 @@ uint8_t right_line[MT9V03X_H];
 #error "Steering window must be inside the camera image"
 #endif
 
-// 转向参数：直道 / 弯道两套（只在普通巡线时切换；环岛、十字沿用弯道增益）
-#define STEER_GAIN          0.40f  // 保留：环岛/十字等特殊状态用的单一增益
-#define STEER_GAIN_STRAIGHT 0.40f  // 直道增益（小一点更平顺）
-#define STEER_GAIN_CURVE    0.65f  // 弯道增益
-#define STEER_KD_STRAIGHT   0.50f  // 直道 D 项：抑制直道上的高频摆动
-#define STEER_KD_CURVE      0.00f  // 弯道 D 项：误差持续同向，D 会变成额外增益
-#define STEER_KD_LP         0.50f  // D 项一阶低通（越小越稳、越滞后）
+/* ===== 要调的参数（就这几个）===== */
+#define STEER_GAIN_STRAIGHT   0.35f   // 直道增益
+#define STEER_GAIN_CURVE      0.50f   // 弯道增益
+#define STEER_GAIN_SPECIAL    0.50f   // 环岛单一增益
+#define STEER_CURVE_A_ON      0.004f  // 曲率超过它 → 弯道档
+#define STEER_FF_MAX          2.0f    // 前馈最大打角（度）
 
-/* 判弯：用实测边界的二次拟合曲率，不用中线（中线可能是补出来的直线）。 */
-#define STEER_CURVE_FIT_TOP     45     // 曲率拟合行带（行号小 = 更远）
-#define STEER_CURVE_FIT_BOTTOM  100
-#define STEER_CURVE_A_ON        0.005f // 曲率超过它 → 弯道档
-#define STEER_CURVE_A_OFF       0.003f // 低于它 → 回直道档（迟滞）
-/* 拟合区内单边补线行数达到它 → 直接判弯道档 */
-#define STEER_SINGLE_ROWS_ON    5
-
-/* 曲率前馈（只作用于曲率变化量）：
- * 入弯时曲率在增大 → 提前给角；弯中曲率稳定 → 前馈自动消失，不与反馈抢方向。
- * 方向反了把 SIGN 改成 -1；入弯还晚就加大 K；抖就减小 LP。 */
-#define STEER_FF_ENABLE         1
-#define STEER_FF_K              240.0f  // 每单位曲率变化给多少度
-#define STEER_FF_MAX            8.0f    // 前馈限幅（度）
-#define STEER_FF_LP             0.50f   // 前馈一阶低通
-#define STEER_FF_SIGN           (-1.0f) // 方向系数
-#define STEER_CONFIRM_FRAMES    5       // 退出弯道档需要连续多少帧
+/* ===== 基本不用动 ===== */
+#define STEER_FF_CURV_SCALE    62.5f   // 曲率×它归一化，1.0 = 给满 FF_MAX
+#define STEER_KD_STRAIGHT      0.50f   // 直道 D 项，抑制高频摆动
+#define STEER_KD_CURVE         0.25f   // 弯道 D 项（同向会变额外增益）
+#define STEER_KD_LP            0.50f   // D 项一阶低通
+#define STEER_CURVE_A_OFF      0.0016f // 低于它回直道档（= 0.4×A_ON）
+#define STEER_CURVE_FIT_TOP    75      // 曲率拟合行带上沿（越小越远）
+#define STEER_CURVE_FIT_BOTTOM 100     // 曲率拟合行带下沿
+#define STEER_FF_LP            0.70f   // 前馈一阶低通
+#define STEER_FF_SIGN          (-1.0f) // 前馈方向
+#define STEER_FB_JUMP          8.0f    // 反馈单帧最大变化（削尖峰）
 
 static float   steer_d_lp;         // D 项低通值
 static float   steer_err_prev;     // 上一帧误差
 static uint8_t steer_d_ok;         // 上一帧误差是否有效
-static float   steer_curv_prev;    // 上一帧带符号曲率（供前馈差分）
-static uint8_t steer_curv_prev_ok; // 上一帧曲率是否有效
 static float   steer_ff;           // 当前前馈舵量（度）
-static uint8_t steer_curve_cnt;    // 迟滞计数 0..STEER_CONFIRM_FRAMES
-static uint8_t steer_curve_active; // 1 = 弯道档
+static int8_t steer_ff_side, steer_ff_pending;
+static uint8_t steer_ff_count, steer_ff_handed_off;
+
+/* feedback 和 target 都使用舵机角度坐标，便于直接比较方向。 */
+static float steer_entry_assist(int enabled, int fit_ok, float magnitude,
+                               float target, float feedback)
+{
+    if (!enabled || STEER_FF_MAX <= 0.0f)
+    {
+        steer_ff_side = steer_ff_pending = 0;
+        steer_ff_count = steer_ff_handed_off = 0;
+        return steer_ff = 0.0f;
+    }
+
+    int side = target > 0.0f ? 1 : -1;
+    int active = fit_ok && magnitude >= STEER_CURVE_A_ON;
+    if (steer_ff_side && fit_ok &&
+        (magnitude <= STEER_CURVE_A_OFF || (active && side != steer_ff_side)))
+    {
+        int candidate = active ? side : 0;
+        if (candidate != steer_ff_pending)
+        {
+            steer_ff_pending = candidate;
+            steer_ff_count = 0;
+        }
+        /* S 弯少等一帧，确认直道仍需要三帧。 */
+        if (++steer_ff_count >= (candidate == 0 ? 3 : 2))
+        {
+            steer_ff_side = candidate;
+            steer_ff_count = steer_ff_handed_off = 0;
+            steer_ff = 0.0f;
+        }
+    }
+    else
+        steer_ff_count = 0;
+
+    if (!steer_ff_side && active)
+        steer_ff_side = side;
+
+    float remaining = 0.0f;
+    if (active && side == steer_ff_side && !steer_ff_handed_off)
+    {
+        float covered = MAX(0.0f, feedback * side);
+        remaining = target * side - covered;
+        if (remaining <= 0.0f)
+        {
+            steer_ff_handed_off = 1;
+            return steer_ff = 0.0f;
+        }
+    }
+    if (active && side != steer_ff_side)
+        return steer_ff = 0.0f;
+
+    /* 建立辅助时滤波，反馈接手时立即扣掉已提供的角度。 */
+    steer_ff += (remaining * steer_ff_side - steer_ff) * STEER_FF_LP;
+    if (active && steer_ff * side > remaining)
+        steer_ff = remaining * side;
+    return steer_ff;
+}
+static uint8_t steer_curve_now;    // 1 = 当前弯道档（带迟滞，供参数切换与着色）
+static float   steer_fb_last;      // 上一帧反馈舵量（限速用）
+static uint8_t steer_fb_ok;        // 上一帧反馈舵量是否有效
 
 
 // 三角权重：中心行权重11，两端权重1；只累计有效行并重新归一化。
 // 双边实测和单边补线均参与；全段无效时返回0，保持上一舵机指令。
-static int control_rows, control_error, fit_single;
+static int control_rows, control_error;
 static int get_weighted_mid_error(float *error)
 {
     control_rows = 0;
@@ -152,11 +208,6 @@ static int get_weighted_mid_error(float *error)
         weighted_error += ((int)(MT9V03X_W / 2) - mid_line[row]) * weight;
         weight_sum += weight;
     }
-    /* 单边补线统计范围与曲率拟合区一致（STEER_CURVE_FIT_TOP..BOTTOM）：
-     * 两个判据看同一段路。补线说明该行有一侧边界丢了，直道上不该出现。 */
-    fit_single = 0;
-    for (int row = STEER_CURVE_FIT_TOP; row <= STEER_CURVE_FIT_BOTTOM && row < MT9V03X_H; ++row)
-        if (img_line_valid[row] == 1) ++fit_single;
     if (weight_sum == 0) return 0;
     *error = (float)weighted_error / weight_sum;
     control_error = (int)*error;
@@ -206,11 +257,10 @@ static void display_track_image(void)
         if (img_line_valid[row])
         {
             int center = mid_line[row] * IMAGE_DISPLAY_W / MT9V03X_W;
-            /* 青色 = 当前真的在用"直道档"：普通巡线 + 曲率判定为直。
-             * 这样颜色和实际参数完全一致，不会再出现"曲率十几却还是青色"。 */
+            /* 青色 = 判为直道（曲率低于门限且不在环岛/十字），弯道为红/黄 */
             int straight_gear = (ring_current_state() == 0) &&
                                 (cross_path_state == 0) &&
-                                (!steer_curve_active);
+                                (!steer_curve_now);
             uint16_t color = straight_gear ? RGB565_CYAN :
                              zebra_draw_flags[row] ? RGB565_GREEN :
                              (img_line_valid[row] >= 2 ? RGB565_RED : RGB565_YELLOW);
@@ -262,6 +312,20 @@ static void display_track_image(void)
         for (int y = t; y <= b; ++y)
             display_image[y][l] = display_image[y][r] = RGB565_GREEN;
     }
+    /* 红砖检测仍在调试，暂时关闭画框。
+    if (brick_mark.level)
+    {
+        int l = brick_mark.left * IMAGE_DISPLAY_W / MT9V03X_W;
+        int r = brick_mark.right * IMAGE_DISPLAY_W / MT9V03X_W;
+        int t = brick_mark.top * IMAGE_DISPLAY_H / MT9V03X_H;
+        int b = brick_mark.bottom * IMAGE_DISPLAY_H / MT9V03X_H;
+        uint16_t color = brick_mark.level == 2 ? RGB565_MAGENTA : RGB565_YELLOW;
+        for (int x = l; x <= r; ++x)
+            display_image[t][x] = display_image[b][x] = color;
+        for (int y = t; y <= b; ++y)
+            display_image[y][l] = display_image[y][r] = color;
+    }
+    */
     const ring_marks_t *points=ring_frame_marks();
     static const uint8_t up[]={4,14,31,0,0},down[]={0,0,31,14,4};
     static const uint8_t diamond[]={4,10,17,10,4},plus[]={4,4,31,4,4};
@@ -323,6 +387,7 @@ static void display_track_image(void)
     tft180_show_string(64, 144, "Z:");
     tft180_show_int(80, 144, zebra_pass_count, 1);
     tft180_show_int(96, 144, img_zebra.detected ? 2 : img_zebra.candidate, 1);
+    // tft180_show_int(112, 144, brick_mark.level, 1);
 }
 
 #define DISPLAY_FRAME_INTERVAL 4u
@@ -346,8 +411,10 @@ int main(void)
             zebra_reset_counters();
             cross_reset_counters();
             ring_reset_all();
+            steer_entry_assist(0, 0, 0.0f, 0.0f, 0.0f);
             enc_distance = 0.0f;
             pwm_set_duty(SERVO_MOTOR_PWM, SERVO_MOTOR_DUTY(servo_motor_duty_middle));
+            motor_diff_steer = 0.0f;
         }
 
         //  mt9v03x摄像头
@@ -378,6 +445,11 @@ int main(void)
                           STEER_LOOKAHEAD_ROW+STEER_WINDOW_RADIUS);
 
             uint8_t zebra_eligible = !ring_current_state() && !cross_path_state;
+            /* 红砖检测仍在调试，暂时关闭每帧调用。
+            brick_mark = brick_detect((const uint8_t *)image, MT9V03X_H, MT9V03X_W,
+                                      left_line, right_line, img_edge_valid,
+                                      zebra_eligible && !img_zebra.candidate);
+            */
             if (!zebra_eligible) img_zebra.candidate = 0;
             zebra_process((const uint8_t *)image, MT9V03X_H, MT9V03X_W,
                           left_line, mid_line, right_line);
@@ -388,55 +460,47 @@ int main(void)
             /* State 4 also steers from its valid island-based midline. */
             if (get_weighted_mid_error(&mid_err))
             {
-                float steer_kp, steer_kd, err_d = 0.0f;
                 int curv_ok = 0;
-                float curv = 0.0f;
-                float curv_signed = 0.0f;   /* 带符号，供前馈用 */
-                int run_state_normal = (ring_current_state() == 0 && cross_path_state == 0) ? 1 : 0;
-                if (run_state_normal)
+                float curv_signed = 0.0f;   /* 左右带符号曲率的平均值 */
+                float curv_mag = 0.0f;      /* 幅值：判弯 + 屏幕着色 */
+                /* 十字不做特殊处理：十字前后往往紧接弯道，判弯/前馈照常工作。
+                 * 只有环岛保留独特处理（它自己的补线 + 单一增益，前馈关闭）。 */
+                int curv_enabled = (ring_current_state() == 0) ? 1 : 0;
+
+                /* 曲率只来自实测边界 */
+                if (curv_enabled)
                 {
-                    /* 普通巡线：直道 / 弯道两套参数。
-                     * 判弯 = 左/右【实测边界】曲率幅值的较大值 或 单边补线行数；
-                     * 前馈 = 左右带符号曲率的平均值。 */
+                    int ok_l = 0, ok_r = 0, n = 0;
+                    float cl = edge_curvature(left_line,  1, MT9V03X_H, MT9V03X_W,
+                                              STEER_CURVE_FIT_TOP, STEER_CURVE_FIT_BOTTOM, &ok_l);
+                    float cr = edge_curvature(right_line, 2, MT9V03X_H, MT9V03X_W,
+                                              STEER_CURVE_FIT_TOP, STEER_CURVE_FIT_BOTTOM, &ok_r);
+                    curv_ok = (ok_l || ok_r) ? 1 : 0;
+                    if (ok_l) { curv_signed += cl; ++n; }
+                    if (ok_r) { curv_signed += cr; ++n; }
+                    if (n) curv_signed /= (float)n;
+                    curv_mag = (curv_signed < 0.0f) ? -curv_signed : curv_signed;
+                    /* 带迟滞的弯道判定：超过 A_ON 进弯道档，低于 A_OFF 回直道档；
+                     * 曲率不可信的帧不改变档位（避免边界丢失时误切）。 */
+                    if (curv_ok)
                     {
-                        int ok_l = 0, ok_r = 0, n = 0;
-                        float cl = edge_curvature(left_line,  1, MT9V03X_H, MT9V03X_W,
-                                                  STEER_CURVE_FIT_TOP, STEER_CURVE_FIT_BOTTOM, &ok_l);
-                        float cr = edge_curvature(right_line, 2, MT9V03X_H, MT9V03X_W,
-                                                  STEER_CURVE_FIT_TOP, STEER_CURVE_FIT_BOTTOM, &ok_r);
-                        float al = cl < 0.0f ? -cl : cl;
-                        float ar = cr < 0.0f ? -cr : cr;
-                        curv_ok = (ok_l || ok_r) ? 1 : 0;
-                        if (ok_l) { curv = al; curv_signed += cl; ++n; }
-                        if (ok_r) { if (ar > curv) curv = ar; curv_signed += cr; ++n; }
-                        if (n) curv_signed /= (float)n;
+                        if (!steer_curve_now)
+                        {
+                            if (curv_mag >= STEER_CURVE_A_ON) steer_curve_now = 1;
+                        }
+                        else
+                        {
+                            if (curv_mag <= STEER_CURVE_A_OFF) steer_curve_now = 0;
+                        }
                     }
-                    /* 进弯道档：曲率是主判据；曲率不可信时才退回"单边补线多"。
-                     * 退出只认曲率——边线补线在出弯后还会持续一阵，用它当判据会
-                     * 导致"出弯了还在按弯道档打角"。 */
-                    if ((curv_ok && curv >= STEER_CURVE_A_ON) ||
-                        (!curv_ok && fit_single >= STEER_SINGLE_ROWS_ON))
-                    {
-                        steer_curve_cnt = STEER_CONFIRM_FRAMES;
-                    }
-                    else if (curv_ok && curv <= STEER_CURVE_A_OFF)
-                    {
-                        if (steer_curve_cnt > 0) --steer_curve_cnt;
-                    }
-                    steer_curve_active = (steer_curve_cnt >= STEER_CONFIRM_FRAMES) ? 1 : 0;
-                    steer_kp = steer_curve_active ? STEER_GAIN_CURVE : STEER_GAIN_STRAIGHT;
-                    steer_kd = steer_curve_active ? STEER_KD_CURVE  : STEER_KD_STRAIGHT;
                 }
                 else
                 {
-                    /* 环岛 / 十字：沿用原来的单一增益，D 项关闭 */
-                    steer_kp = STEER_GAIN;
-                    steer_kd = 0.0f;
-                    steer_curve_cnt = 0;
-                    steer_curve_active = 0;
+                    steer_curve_now = 0;
                 }
 
                 /* D 项：只在连续两帧误差都有效时才产生，并对差分做一次低通 */
+                float err_d = 0.0f;
                 if (steer_d_ok)
                 {
                     steer_d_lp += ((mid_err - steer_err_prev) - steer_d_lp) * STEER_KD_LP;
@@ -444,52 +508,59 @@ int main(void)
                 }
                 steer_err_prev = mid_err;
 
-                /* 曲率前馈：只在【弯度变大】时给（入弯），弯中稳定时为 0。
-                 * 出弯（弯度变小）不给反向脉冲，否则会把车甩到另一侧。
-                 * 用幅值比较判断"变大/变小"，左右弯都通用。 */
-                float ff_duty = 0.0f;
-#if STEER_FF_ENABLE
-                if (run_state_normal && curv_ok && steer_curv_prev_ok)
+                /* 参数选择：直道/弯道两套；只有十字用 SPECIAL 且关 D */
+                float steer_kp, steer_kd;
+                if (curv_enabled)
                 {
-                    float mag      = (curv_signed < 0.0f) ? -curv_signed : curv_signed;
-                    float mag_prev = (steer_curv_prev < 0.0f) ? -steer_curv_prev : steer_curv_prev;
-                    float tgt = 0.0f;
-                    if (mag > mag_prev)
-                    {
-                        float dir = (curv_signed < 0.0f) ? -1.0f : 1.0f;
-                        tgt = STEER_FF_SIGN * dir * STEER_FF_K * (mag - mag_prev);
-                        if (tgt >  STEER_FF_MAX) tgt =  STEER_FF_MAX;
-                        if (tgt < -STEER_FF_MAX) tgt = -STEER_FF_MAX;
-                    }
-                    steer_ff += (tgt - steer_ff) * STEER_FF_LP;
+                    steer_kp = steer_curve_now ? STEER_GAIN_CURVE : STEER_GAIN_STRAIGHT;
+                    steer_kd = steer_curve_now ? STEER_KD_CURVE    : STEER_KD_STRAIGHT;
                 }
                 else
                 {
-                    steer_ff += (0.0f - steer_ff) * STEER_FF_LP;   /* 不可信时回零 */
+                    steer_kp = STEER_GAIN_SPECIAL;
+                    steer_kd = 0.0f;
                 }
-                ff_duty = steer_ff;
-#endif
 
-                //舵机根据误差乘以系数打角（前馈直接叠加到舵量上）
-                float tmp_duty = servo_motor_duty_middle -
-                                 (mid_err * steer_kp + err_d * steer_kd) * SERVO_DIR
-                                 + ff_duty;
+                /* 反馈部分只削"异常跳变"：正常入弯每帧 4~6 不受影响，
+                 * 单帧毛刺（跳十几）被截到 8。前馈走另一条路，不参与限速。 */
+                {
+                    float fb = mid_err * steer_kp + err_d * steer_kd;
+                    if (!steer_fb_ok)
+                    {
+                        steer_fb_last = fb;
+                        steer_fb_ok = 1;
+                    }
+                    else
+                    {
+                        float d = fb - steer_fb_last;
+                        if (d >  STEER_FB_JUMP) d =  STEER_FB_JUMP;
+                        if (d < -STEER_FB_JUMP) d = -STEER_FB_JUMP;
+                        steer_fb_last += d;
+                    }
+                }
+
+                float feedback = -steer_fb_last * SERVO_DIR;
+                float curvature = MAX(-1.0f, MIN(1.0f, curv_signed * STEER_FF_CURV_SCALE));
+                float target = STEER_FF_SIGN * STEER_FF_MAX * curvature;
+                float assist = steer_entry_assist(curv_enabled, curv_ok, curv_mag,
+                                                  target, feedback);
+                float tmp_duty = servo_motor_duty_middle + feedback + assist;
                 // 限幅
                 tmp_duty = MAX(tmp_duty,MIN(SERVO_MOTOR_L_MAX,SERVO_MOTOR_R_MAX));
                 tmp_duty = MIN(tmp_duty,MAX(SERVO_MOTOR_L_MAX,SERVO_MOTOR_R_MAX));
                 pwm_set_duty(SERVO_MOTOR_PWM, SERVO_MOTOR_DUTY(tmp_duty));
+                motor_diff_steer = (servo_motor_duty_middle - tmp_duty) * SERVO_DIR;
                 steer_d_ok = 1;
-
-                /* 记录本帧带符号曲率，供下一帧做差分（前馈用） */
-                steer_curv_prev = curv_signed;
-                steer_curv_prev_ok = (run_state_normal && curv_ok) ? 1 : 0;
             }
             else
             {
-                /* 本帧没有有效中线：清掉 D 项与前馈历史，下一帧重新起算 */
+                /* 本帧没有有效中线：清掉全部历史，下一帧重新起算 */
                 steer_d_ok = 0;
-                steer_curv_prev_ok = 0;
+                steer_fb_ok = 0;
                 steer_ff = 0.0f;
+                steer_ff_count = 0;
+                motor_diff_steer = 0.0f;
+                steer_curve_now = 0;
             }
 						//float mid_err = (MT9V03X_W/2) - mid_line[MT9V03X_H-MT9V03X_H/4];
 						// 方向PD控制

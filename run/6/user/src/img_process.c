@@ -1032,17 +1032,21 @@ void cross_process(const uint8_t *image,uint8_t rows,uint8_t cols,
  * 只看实测边界（img_edge_valid 对应位），绝不用补出来的中线：
  * 中线可能是"单边 + 半宽"补出来的直线，它的曲率没有物理意义。
  * 有效点不够或方程病态时返回 0，调用方应保持上一次档位。 */
-float edge_curvature(const uint8_t *line, int ok_bit,
-                     int rows, int cols, int y_lo, int y_hi, int *ok)
+/* 二次拟合的完整结果：x = a*dy² + b*dy + c，dy = y − 0.5*(y_lo+y_hi)。
+ * 供判弯（取 a）与屏幕显示拟合曲线（用 a,b,c）共用。 */
+int edge_fit(const uint8_t *line, int ok_bit, int rows, int cols,
+             int y_lo, int y_hi, float *a_out, float *b_out, float *c_out)
 {
     double s0=0,s1=0,s2=0,s3=0,s4=0,t0=0,t1=0,t2=0;
-    double yc, det, a;
+    double yc, det, a, b, c;
     int n=0;
-    if(ok)*ok=0;
-    if(!line)return 0.0f;
+    if(a_out)*a_out=0.0f;
+    if(b_out)*b_out=0.0f;
+    if(c_out)*c_out=0.0f;
+    if(!line)return 0;
     if(y_hi>rows-1)y_hi=rows-1;
     if(y_lo<0)y_lo=0;
-    if(y_hi-y_lo+1<LANE_CURVE_MIN_ROWS)return 0.0f;
+    if(y_hi-y_lo+1<LANE_CURVE_MIN_ROWS)return 0;
     yc=0.5*(y_lo+y_hi);                 /* 以区间中点为中心，改善数值条件 */
     for(int y=y_lo;y<=y_hi;++y){
         double yy,x;
@@ -1054,13 +1058,23 @@ float edge_curvature(const uint8_t *line, int ok_bit,
         t0+=x; t1+=x*yy; t2+=x*yy*yy;
         ++n;
     }
-    if(n<LANE_CURVE_MIN_ROWS)return 0.0f;
-    /* 解 3x3 正规方程（克莱姆法则），只需要 a */
+    if(n<LANE_CURVE_MIN_ROWS)return 0;
     det = s0*(s2*s4-s3*s3) - s1*(s1*s4-s3*s2) + s2*(s1*s3-s2*s2);
-    if(det<1e-6 && det>-1e-6)return 0.0f;
-    a = ( s0*(s2*t2-s3*t1) - s1*(s1*t2-s3*t0) + t0*(s1*s3-s2*s2) ) / det;
-    if(ok)*ok=1;
-    /* 返回【带符号】曲率：符号表示弯的方向，供转向前馈用；
-     * 判弯时调用方取绝对值。 */
-    return (float)a;
+    if(det<1e-6 && det>-1e-6)return 0;
+    a = ( s0*(s2*t2-s3*t1) - s1*(s1*t2-s2*t1) + t0*(s1*s3-s2*s2) ) / det;
+    b = ( s0*(t1*s4-s3*t2) - t0*(s1*s4-s3*s2) + s2*(s1*t2-s2*t1) ) / det;
+    c = ( t0*(s2*s4-s3*s3) - s1*(t1*s4-s3*t2) + s2*(t1*s3-s2*t2) ) / det;
+    if(a_out)*a_out=(float)a;
+    if(b_out)*b_out=(float)b;
+    if(c_out)*c_out=(float)c;
+    return 1;
+}
+
+float edge_curvature(const uint8_t *line, int ok_bit,
+                     int rows, int cols, int y_lo, int y_hi, int *ok)
+{
+    float a;
+    int r = edge_fit(line, ok_bit, rows, cols, y_lo, y_hi, &a, 0, 0);
+    if(ok)*ok=r;
+    return r ? a : 0.0f;
 }

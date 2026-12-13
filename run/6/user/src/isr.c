@@ -37,6 +37,12 @@
 #include "isr.h"
 #include "main.h"
 
+/* ==================== 差速试车调参 ==================== */
+#define MOTOR_DIFF_MAX_REDUCTION 0.06f  // 内轮最大降速比例，0 关闭差速
+#define MOTOR_DIFF_RISE_PER_TICK 0.01f  // 每 10 ms 最多增加的降速比例
+#define MOTOR_DIFF_DEADBAND_DEG   2.0f  // 舵角死区，单位：度
+#define MOTOR_DIFF_FULL_DEG      15.0f  // 达到最大降速的舵角，单位：度
+
 int16 encoder_data_1 = 0;
 int16 encoder_data_2 = 0;
 int16 encoder_data_3 = 0;
@@ -47,6 +53,29 @@ volatile float enc_distance = 0.0f;
 
 /* 斑马线反向制动的计时（10 ms 一拍） */
 static uint8_t zebra_brake_ticks = 0;
+static float motor_diff_reduction; // 正值减左轮，负值减右轮
+
+static float motor_diff_update(float steer)
+{
+    float angle = steer < 0.0f ? -steer : steer;
+    if (angle <= MOTOR_DIFF_DEADBAND_DEG)
+        return motor_diff_reduction = 0.0f;
+
+    float fraction = (angle - MOTOR_DIFF_DEADBAND_DEG) /
+                     (MOTOR_DIFF_FULL_DEG - MOTOR_DIFF_DEADBAND_DEG);
+    float desired = MIN(fraction, 1.0f) * MOTOR_DIFF_MAX_REDUCTION;
+    if (steer < 0.0f) desired = -desired;
+
+    if (desired * motor_diff_reduction < 0.0f)
+        return motor_diff_reduction = 0.0f; // 换向当拍两轮同速
+
+    float current = motor_diff_reduction < 0.0f ? -motor_diff_reduction : motor_diff_reduction;
+    if (desired > current + MOTOR_DIFF_RISE_PER_TICK)
+        desired = current + MOTOR_DIFF_RISE_PER_TICK;
+    if (desired < -current - MOTOR_DIFF_RISE_PER_TICK)
+        desired = -current - MOTOR_DIFF_RISE_PER_TICK;
+    return motor_diff_reduction = desired;
+}
 
 
 
@@ -84,6 +113,8 @@ void PIT_IRQHandler(void)
         }
 
         float target = zebra_motor_target(speed_target);
+        float differential = target > 0.0f && !zebra_stop_requested
+            ? motor_diff_update(motor_diff_steer) : motor_diff_update(0.0f);
         if (target <= 0.0f)
         {
             /* 斑马线停车：反向制动，最多 200 ms。
@@ -128,14 +159,16 @@ void PIT_IRQHandler(void)
             // 编码器值即为速度值
             speed_real = encoder_data_1;
             // PID更新
-            speed_pwm = PidLocCtrl(&speed_pid_l, target - speed_real, 1.f);
+            float left_target = target * (1.0f - MAX(differential, 0.0f));
+            speed_pwm = PidLocCtrl(&speed_pid_l, left_target - speed_real, 1.f);
             // 只考虑一个方向转动
             pwm_set_duty(MOTOR1_PWM, MAX(speed_pwm, 0));
             gpio_set_level(MOTOR1_DIR, MOTOR1_FORWARD_DIR_LEVEL);
             // 编码器值即为速度值
             speed_real = encoder_data_2;
             // PID更新
-            speed_pwm = PidLocCtrl(&speed_pid_r, target - speed_real, 1.f);
+            float right_target = target * (1.0f + MIN(differential, 0.0f));
+            speed_pwm = PidLocCtrl(&speed_pid_r, right_target - speed_real, 1.f);
             // 只考虑一个方向转动
             pwm_set_duty(MOTOR2_PWM, MAX(speed_pwm, 0));
             gpio_set_level(MOTOR2_DIR, MOTOR2_FORWARD_DIR_LEVEL);

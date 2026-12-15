@@ -1,3 +1,4 @@
+#include <stdio.h>
 #include "ring_process.h"
 /* 红砖检测仍在调试，暂时关闭。
 #include "brick_detect.h"
@@ -93,7 +94,7 @@ uint8_t right_line[MT9V03X_H];
 
 // 加权前瞻：以85行为中心，取75~95行；行号越小，看得越远。
 // 调前瞻只需修改中心行；半径控制参与平均的范围。
-#define STEER_LOOKAHEAD_ROW 80
+#define STEER_LOOKAHEAD_ROW 75
 #define STEER_WINDOW_RADIUS 15
 
 #if STEER_WINDOW_RADIUS < 0 || STEER_LOOKAHEAD_ROW - STEER_WINDOW_RADIUS < 0 || STEER_LOOKAHEAD_ROW + STEER_WINDOW_RADIUS >= MT9V03X_H
@@ -101,23 +102,25 @@ uint8_t right_line[MT9V03X_H];
 #endif
 
 /* ===== 要调的参数（就这几个）===== */
-#define STEER_GAIN_STRAIGHT   0.35f   // 直道增益
+#define STEER_HEADING_GAIN  6.0f    // 局部航向增益，设 0 关闭
+#define STEER_HEADING_MAX   4.0f    // 航向附加舵角上限（度）
+#define STEER_GAIN_STRAIGHT   0.30f   // 直道增益
 #define STEER_GAIN_CURVE      0.50f   // 弯道增益
-#define STEER_GAIN_SPECIAL    0.50f   // 环岛单一增益
+#define STEER_GAIN_SPECIAL    0.40f   // 环岛单一增益
 #define STEER_CURVE_A_ON      0.004f  // 曲率超过它 → 弯道档
-#define STEER_FF_MAX          2.0f    // 前馈最大打角（度）
+#define STEER_FF_MAX          3.0f    // 前馈最大打角（度）
 
 /* ===== 基本不用动 ===== */
 #define STEER_FF_CURV_SCALE    62.5f   // 曲率×它归一化，1.0 = 给满 FF_MAX
 #define STEER_KD_STRAIGHT      0.50f   // 直道 D 项，抑制高频摆动
-#define STEER_KD_CURVE         0.25f   // 弯道 D 项（同向会变额外增益）
+#define STEER_KD_CURVE         0.50f   // 弯道 D 项（同向会变额外增益）
 #define STEER_KD_LP            0.50f   // D 项一阶低通
 #define STEER_CURVE_A_OFF      0.0016f // 低于它回直道档（= 0.4×A_ON）
-#define STEER_CURVE_FIT_TOP    75      // 曲率拟合行带上沿（越小越远）
-#define STEER_CURVE_FIT_BOTTOM 100     // 曲率拟合行带下沿
+#define STEER_CURVE_FIT_TOP    70      // 曲率拟合行带上沿（越小越远）
+#define STEER_CURVE_FIT_BOTTOM 95      // 曲率拟合行带下沿
 #define STEER_FF_LP            0.70f   // 前馈一阶低通
 #define STEER_FF_SIGN          (-1.0f) // 前馈方向
-#define STEER_FB_JUMP          8.0f    // 反馈单帧最大变化（削尖峰）
+#define STEER_FB_JUMP          10.0f   // 反馈单帧最大变化（削尖峰）
 
 static float   steer_d_lp;         // D 项低通值
 static float   steer_err_prev;     // 上一帧误差
@@ -190,6 +193,34 @@ static uint8_t steer_fb_ok;        // 上一帧反馈舵量是否有效
 // 三角权重：中心行权重11，两端权重1；只累计有效行并重新归一化。
 // 双边实测和单边补线均参与；全段无效时返回0，保持上一舵机指令。
 static int control_rows, control_error;
+/* Symmetric pairs cancel a constant offset and even-order curvature.
+ * Use lane-width units before differencing to reduce perspective bias.
+ * Positive when the lane points left ahead, like positive mid_err. */
+static __attribute__((noinline)) float heading_feedback(void)
+{
+    const int c=STEER_LOOKAHEAD_ROW;
+    float slopes[STEER_WINDOW_RADIUS+1];
+    int count=0;
+    for(int d=5;d<=STEER_WINDOW_RADIUS;++d){
+        int f=c-d,n=c+d;
+        if(img_line_valid[f]!=2 || img_line_valid[n]!=2 ||
+           img_edge_valid[f]!=3 || img_edge_valid[n]!=3)continue;
+        int wf=(int)right_line[f]-left_line[f],wn=(int)right_line[n]-left_line[n];
+        if(wf<12 || wn<12 || wf>2*wn || wn>2*wf)continue;
+        float far_x=((int)left_line[f]+right_line[f]-2*(MT9V03X_W/2))*0.5f/wf;
+        float near_x=((int)left_line[n]+right_line[n]-2*(MT9V03X_W/2))*0.5f/wn;
+        float slope=(near_x-far_x)*(wn+wf)/(4.0f*d);
+        int i=count++;
+        while(i>0 && slopes[i-1]>slope){slopes[i]=slopes[i-1];--i;}
+        slopes[i]=slope;
+    }
+    if(count<4)return 0.0f;
+    float median=0.5f*(slopes[count/2]+slopes[(count-1)/2]);
+    if(slopes[3*count/4]-slopes[count/4]>0.45f)return 0.0f;
+    float angle=STEER_HEADING_GAIN*median;
+    return MAX(-STEER_HEADING_MAX,MIN(STEER_HEADING_MAX,angle));
+}
+
 static int get_weighted_mid_error(float *error)
 {
     control_rows = 0;
@@ -208,6 +239,20 @@ static int get_weighted_mid_error(float *error)
         weighted_error += ((int)(MT9V03X_W / 2) - mid_line[row]) * weight;
         weight_sum += weight;
     }
+    /* A shallow exit can put the entire normal offset below the window.
+     * Tag 4 in S4 identifies the measured-edge phase, not the locked line. */
+    if (weight_sum == 0 && ring_current_state() == 4)
+    {
+        for (int row = STEER_LOOKAHEAD_ROW + STEER_WINDOW_RADIUS + 1;
+             row < MT9V03X_H; ++row)
+        {
+            if (img_line_valid[row] != 4) continue;
+            int weight = MT9V03X_H - row;
+            weighted_error += ((int)(MT9V03X_W / 2) - mid_line[row]) * weight;
+            weight_sum += weight;
+            ++control_rows;
+        }
+    }
     if (weight_sum == 0) return 0;
     *error = (float)weighted_error / weight_sum;
     control_error = (int)*error;
@@ -215,7 +260,7 @@ static int get_weighted_mid_error(float *error)
 }
 
 #define IMAGE_DISPLAY_W 125
-#define IMAGE_DISPLAY_H 100
+#define IMAGE_DISPLAY_H 96
 // 在屏幕分辨率上合成标线，避免单像素中线被缩放采样跳过。
 static uint16_t display_image[IMAGE_DISPLAY_H][IMAGE_DISPLAY_W];
 
@@ -347,20 +392,21 @@ static void display_track_image(void)
     draw_ring_mark(points->lower,down,RGB565_GREEN);
     draw_ring_mark(points->upper,up,RGB565_CYAN);
     /* 第一行先清空，避免不同布局互相残留。 */
-    tft180_show_string(0,112,"                ");
+    tft180_show_string(0,96,"                ");
     if(ring_current_state()){
-        tft180_show_string(0,112,"C:");
-        tft180_show_int(16,112,control_rows,3);
-        tft180_show_string(40,112," E:");
-        tft180_show_int(64,112,control_error,4);
-        tft180_show_string(96,112,"   ");
+        tft180_show_string(0,96,"C:");
+        tft180_show_int(16,96,control_rows,3);
+        tft180_show_string(40,96," E:");
+        tft180_show_int(64,96,control_error,4);
+        tft180_show_string(96,96,"   ");
     }else{
-        tft180_show_string(0, 112, "X:");
-        tft180_show_int(16, 112, img_cross.detected, 1);
-        tft180_show_string(40, 112, "P:");
-        tft180_show_int(56, 112, cross_path_state, 1);
-        tft180_show_string(80, 112, "M:");
-        tft180_show_int(96, 112, img_cross.corner_mask, 2);
+        tft180_show_string(0, 96, "X:");
+        if(cross_entry_guard()) tft180_show_string(16,96,"?");
+        else tft180_show_int(16, 96, img_cross.detected, 1);
+        tft180_show_string(40, 96, "P:");
+        tft180_show_int(56, 96, cross_path_state, 1);
+        tft180_show_string(80, 96, "M:");
+        tft180_show_int(96, 96, img_cross.corner_mask, 2);
     }
     /* 第二行右侧：0 = 普通巡线；L1~L5 = 左侧环岛；R1~R5 = 右侧环岛 */
     {
@@ -373,21 +419,35 @@ static void display_track_image(void)
             rb[0] = (ring_side_value() < 0) ? 'R' : 'L';
             rb[1] = (char)('0' + (st > 5 ? 5 : st));
         }
-        tft180_show_string(104, 128, rb);
+        tft180_show_string(104, 112, rb);
     }
     // 一次发送合成画面，避免先擦掉旧线、后叠加新线造成额外闪烁。
     tft180_show_rgb565_image(0, 0, (const uint16 *)display_image,
                             IMAGE_DISPLAY_W, IMAGE_DISPLAY_H,
                             IMAGE_DISPLAY_W, IMAGE_DISPLAY_H, 0);
     // V: 有效中线行数，S: 其中单边补偿行数（总计120行）。
-    tft180_show_string(0, 128, "V:");
-    tft180_show_int(16, 128, valid_rows, 3);
-    tft180_show_string(56, 128, "S:");
-    tft180_show_int(72, 128, single_rows, 3);
-    tft180_show_string(64, 144, "Z:");
-    tft180_show_int(80, 144, zebra_pass_count, 1);
-    tft180_show_int(96, 144, img_zebra.detected ? 2 : img_zebra.candidate, 1);
-    // tft180_show_int(112, 144, brick_mark.level, 1);
+    {
+        char line[17];
+        uint32 pwm, sample;
+        int left, right, target;
+        do {
+            sample = motor_sample_id;
+            left = encoder_data_1;
+            right = encoder_data_2;
+            target = motor_target_display;
+            pwm = motor_pwm_snapshot;
+        } while (sample != motor_sample_id);
+        snprintf(line, sizeof line, "V%3d S%3d Z%d%d", (int)valid_rows, (int)single_rows,
+                 (int)zebra_pass_count, img_zebra.detected ? 2 : (int)img_zebra.candidate);
+        tft180_show_string(0, 112, line);
+        snprintf(line, sizeof line, "L%4d R%4d T%3d", left, right, target);
+        tft180_show_string(0, 128, line);
+        /* Lowercase wheel labels indicate reverse braking. M is the forward PI limit. */
+        snprintf(line, sizeof line, (pwm >> 31) ? "l%4u r%4uM%4u" : "L%4u R%4uM%4u",
+                 (unsigned)((pwm >> 16) & 0x7fffu), (unsigned)(pwm & 0xffffu),
+                 (unsigned)speed_pid_l.outmax);
+        tft180_show_string(0, 144, line);
+    }
 }
 
 #define DISPLAY_FRAME_INTERVAL 4u
@@ -524,7 +584,11 @@ int main(void)
                 /* 反馈部分只削"异常跳变"：正常入弯每帧 4~6 不受影响，
                  * 单帧毛刺（跳十几）被截到 8。前馈走另一条路，不参与限速。 */
                 {
-                    float fb = mid_err * steer_kp + err_d * steer_kd;
+                    float heading=0.0f;
+                    if(STEER_HEADING_GAIN>0.0f && zebra_eligible && !img_cross.detected &&
+                       !img_zebra.candidate && !img_zebra.detected && !zebra_stop_requested)
+                        heading=heading_feedback();
+                    float fb = mid_err * steer_kp + err_d * steer_kd + heading;
                     if (!steer_fb_ok)
                     {
                         steer_fb_last = fb;
@@ -574,7 +638,6 @@ int main(void)
             if (display_due == DISPLAY_FRAME_INTERVAL && !mt9v03x_finish_flag)
             {
                 display_track_image();
-                tft180_show_float(0, 144, speed_pwm, 4, 2);
                 display_due = 0;
             }
         }

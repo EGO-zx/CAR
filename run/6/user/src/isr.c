@@ -37,14 +37,17 @@
 #include "isr.h"
 #include "main.h"
 
-/* ==================== 差速试车调参 ==================== */
 #define MOTOR_DIFF_MAX_REDUCTION 0.06f  // 内轮最大降速比例，0 关闭差速
 #define MOTOR_DIFF_RISE_PER_TICK 0.01f  // 每 10 ms 最多增加的降速比例
 #define MOTOR_DIFF_DEADBAND_DEG   2.0f  // 舵角死区，单位：度
 #define MOTOR_DIFF_FULL_DEG      15.0f  // 达到最大降速的舵角，单位：度
 
-int16 encoder_data_1 = 0;
-int16 encoder_data_2 = 0;
+/* High/low words: left/right PWM. Bit 31 marks reverse braking. */
+volatile uint32 motor_pwm_snapshot;
+volatile uint32 motor_sample_id;
+volatile int motor_target_display;
+volatile int16 encoder_data_1 = 0;
+volatile int16 encoder_data_2 = 0;
 int16 encoder_data_3 = 0;
 int16 encoder_data_4 = 0;
 
@@ -96,9 +99,9 @@ void PIT_IRQHandler(void)
     {
         key_scanner();   /* 10 ms 扫描一次按键（key_init(10)） */
         // 获取编码器读数
-        encoder_data_1 = -encoder_get_count(ENCODER_1); // 获取编码器计数
+        encoder_data_1 = +encoder_get_count(ENCODER_1); // 获取编码器计数
         encoder_clear_count(ENCODER_1);                // 清空编码器计数
-        encoder_data_2 = +encoder_get_count(ENCODER_2);
+        encoder_data_2 = -encoder_get_count(ENCODER_2);
         encoder_clear_count(ENCODER_2);
         {
             float d1 = (float)encoder_data_1, d2 = (float)encoder_data_2;
@@ -145,12 +148,14 @@ void PIT_IRQHandler(void)
                     MOTOR2_FORWARD_DIR_LEVEL == GPIO_HIGH ? GPIO_LOW : GPIO_HIGH);
                 pwm_set_duty(MOTOR1_PWM, b1);
                 pwm_set_duty(MOTOR2_PWM, b2);
+                motor_pwm_snapshot = 0x80000000u | ((uint32)b1 << 16) | (uint32)b2;
                 ++zebra_brake_ticks;
             }
             else
             {
                 pwm_set_duty(MOTOR1_PWM, 0);
                 pwm_set_duty(MOTOR2_PWM, 0);
+                motor_pwm_snapshot = 0u;
             }
         }
         else
@@ -160,7 +165,7 @@ void PIT_IRQHandler(void)
             speed_real = encoder_data_1;
             // PID更新
             float left_target = target * (1.0f - MAX(differential, 0.0f));
-            speed_pwm = PidLocCtrl(&speed_pid_l, left_target - speed_real, 1.f);
+            speed_pwm = PidIncCtrl(&speed_pid_l, left_target - speed_real, 1.f);
             // 只考虑一个方向转动
             pwm_set_duty(MOTOR1_PWM, MAX(speed_pwm, 0));
             gpio_set_level(MOTOR1_DIR, MOTOR1_FORWARD_DIR_LEVEL);
@@ -168,12 +173,15 @@ void PIT_IRQHandler(void)
             speed_real = encoder_data_2;
             // PID更新
             float right_target = target * (1.0f + MIN(differential, 0.0f));
-            speed_pwm = PidLocCtrl(&speed_pid_r, right_target - speed_real, 1.f);
+            speed_pwm = PidIncCtrl(&speed_pid_r, right_target - speed_real, 1.f);
             // 只考虑一个方向转动
             pwm_set_duty(MOTOR2_PWM, MAX(speed_pwm, 0));
+            motor_pwm_snapshot = ((uint32)speed_pid_l.out << 16) | (uint32)speed_pid_r.out;
             gpio_set_level(MOTOR2_DIR, MOTOR2_FORWARD_DIR_LEVEL);
         }
 
+        motor_target_display = (int)target;
+        ++motor_sample_id;
         pit_flag_clear(PIT_CH0);
     }
 

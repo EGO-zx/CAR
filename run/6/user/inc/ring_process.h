@@ -3,6 +3,7 @@
 #include "ring_s1.h"
 typedef struct { s1_point_t upper,middle,lower,shoulder,candidate,anchor; } ring_marks_t;
 const ring_marks_t *ring_frame_marks(void);
+uint8_t cross_entry_guard(void);
 uint8_t ring_current_state(void);
 /* 环岛方向：+1 左侧，-1 右侧（进环后锁定） */
 int8_t ring_side_value(void);

@@ -1,19 +1,29 @@
 #include "ring_process.h"
 #include "ring_side.h"
 
-/* 环岛方向：+1 左侧（默认），-1 右侧；未进环时每帧判定，进环后锁定 */
-int8_t g_ring_side = 1;
+/* 0 未确定，+1 左环，-1 右环。仅确认入口后锁定方向。 */
+int8_t g_ring_side = 0;
 int8_t ring_side_value(void) { return g_ring_side; }
 
-/* 方向切换迟滞：质量分差多少才算"更像"，以及连续多少帧一致才真正切换 */
-#define SIDE_MARGIN          5
-#define SIDE_CONFIRM_FRAMES  3
-static int8_t  side_pending;   /* 待确认的方向 */
-static uint8_t side_confirm;   /* 连续一致帧数 */
 #include "img_process.h"
 #include "ring_s3.h"
 #include "ring_s4.h"
 #include <string.h>
+
+/* Slanted junction: each near lip may appear at a different image row. */
+#define CROSS_OPEN_ROWS     5   /* consecutive rows beyond the lip */
+#define CROSS_OPEN_STEP    12   /* outward displacement in pixels */
+#define CROSS_OPEN_GAP     20   /* maximum vertical separation of the lips */
+#define CROSS_OPEN_TOP     28   /* exclude distant background */
+#define CROSS_OPEN_HOLD    3   /* bridge brief losses, no delay on clean rings */
+#define CROSS_OPEN_RAMP    6   /* rows allowed for a sloping lip */
+#define FOLD_TOP       35
+#define FOLD_BOTTOM   105
+#define FOLD_ARM       10  /* measured rows on each side of the tip */
+#define FOLD_RISE       8  /* minimum horizontal travel per arm */
+#define FOLD_PAIR_GAP  48  /* separation from opposite opening lip */
+static uint8_t cross_guard,opening_hold;
+uint8_t cross_entry_guard(void) { return cross_guard; }
 
 static ring_marks_t marks;
 const ring_marks_t *ring_frame_marks(void) { return &marks; }
@@ -55,14 +65,14 @@ static void s1_bridge_apply(int rows,int cols,const s1_result_t *o,
             int l=o->middle.x+(o->lower.x-o->middle.x)*(y-o->middle.y)/
                 (o->lower.y-o->middle.y);
             int outer;
-            cross_draw_left[y]=(uint8_t)l;
-            cross_draw_flags[y]=1;
+            (g_ring_side<0?cross_draw_right:cross_draw_left)[y]=(uint8_t)l;
+            cross_draw_flags[y]=g_ring_side<0?2:1;
             /* 方向对称：左环用右侧实测边界，右环用左侧实测边界，
              * 半宽 = 外侧边界到内岛线的距离，两侧公式一致。 */
             if(g_ring_side<0){
                 outer=left[y];
                 if(!(img_edge_valid[y]&1) || outer<0 || outer>=l || l-outer<S1_MIN_WIDTH)continue;
-                samples[y]=(uint16_t)(l-outer);
+                samples[y]=(uint16_t)(2*((l-outer+1)/2));
             }else{
                 outer=right[y];
                 if(!(img_edge_valid[y]&2) || outer>=cols || outer-l<S1_MIN_WIDTH)continue;
@@ -118,6 +128,48 @@ static void measure_straight(int rows,const uint8_t *left,const uint8_t *right)
 /* Left opening ROI: left eighth of the image, bottom quarter. */
 static uint8_t opening_seen,closed_frames;
 
+static void s2_bridge_apply(const uint8_t *image,int rows,int cols,s1_point_t upper,
+                            const uint8_t *left,const uint8_t *right,uint8_t *mid)
+{
+    int bottom=rows-1;
+    int left_ring=g_ring_side>0;
+    int outer_bit=left_ring?2:1;
+    int inner_bit=left_ring?1:2;
+    const uint8_t *outer=left_ring?right:left;
+    const uint8_t *inner=left_ring?left:right;
+    uint8_t *draw=left_ring?cross_draw_right:cross_draw_left;
+
+    uint8_t fallback_mid[256],fallback_valid[256];
+    int fallback_ready=0;
+
+    int end=outer[bottom];
+    int inside=end+(left_ring?-1:1);
+    if(!upper.valid || upper.y<0 || upper.y>=bottom || upper.x<0 || upper.x>=cols ||
+       !(img_edge_valid[bottom]&outer_bit) || end>=cols || inside<0 || inside>=cols ||
+       image[bottom*cols+end] || !image[bottom*cols+inside]){
+        ring_s2_apply(image,rows,cols,&island,s1_bridge_width,mid,img_line_valid);
+        return;
+    }
+
+    for(int y=upper.y;y<=bottom;++y){
+        int boundary=upper.x+(end-upper.x)*(y-upper.y)/(bottom-upper.y);
+        draw[y]=(uint8_t)boundary;
+        cross_draw_flags[y]=(uint8_t)outer_bit;
+        int width=left_ring?boundary-inner[y]:inner[y]-boundary;
+        if(!(img_edge_valid[y]&inner_bit) || inner[y]>=cols){
+            if(!fallback_ready){
+                ring_s2_apply(image,rows,cols,&island,s1_bridge_width,fallback_mid,fallback_valid);
+                fallback_ready=1;
+            }
+            img_line_valid[y]=fallback_valid[y];
+            if(fallback_valid[y])mid[y]=fallback_mid[y];
+        }else if(width>=S1_MIN_WIDTH){
+            mid[y]=(uint8_t)((boundary+inner[y])/2);
+            img_line_valid[y]=5;
+        }
+    }
+}
+
 static int opening_closed(const uint8_t *image,int rows,int cols)
 {
     int white_run=0;
@@ -142,6 +194,7 @@ static int opening_closed(const uint8_t *image,int rows,int cols)
 
 static void finish_ring(void)
 {
+    g_ring_side=0;
     opening_seen=closed_frames=0;
     ring_s1_state_reset(&ring);
     ring_s2_reset(&island_tracker);
@@ -155,8 +208,7 @@ static void finish_ring(void)
 void ring_reset_all(void)
 {
     finish_ring();
-    side_pending = g_ring_side;
-    side_confirm = 0;
+    cross_guard=opening_hold=0;
 }
 
 /* Re-seed from the measured shoulder below a confirmed exit corner.
@@ -200,9 +252,7 @@ static void reacquire_at_exit(const uint8_t *image,int rows,int cols,
     }
 }
 
-/* 判据对称：同一套"外侧直线 + 内侧丢线 + 直线度"快速判断某一侧像不像环岛。
- * 返回值是质量分：0 = 不像；>0 越大越像（100 − 最大拟合残差）。
- * 两侧用完全相同的阈值，靠比分决定方向，任何一侧都没有优先级。 */
+/* Only mask an opening if the opposite edge stays straight. */
 static int side_precheck(const uint8_t *outer,const uint8_t *flags,int rows,
                          int out_bit,int in_bit)
 {
@@ -238,51 +288,226 @@ static int side_precheck(const uint8_t *outer,const uint8_t *flags,int rows,
     if(worst>S1_LINE_RESIDUAL)return 0;
     return 100-worst;
 }
+
+/* Reject a sudden false inner edge using the same geometry on either side. */
+static int filter_opening(int side,int rows,const uint8_t *left,const uint8_t *right,
+                          const uint8_t *raw,uint8_t *filtered)
+{
+    const uint8_t *outer=side>0?right:left;
+    int inner_bit=side>0?1:2;
+    if(straight_samples<4 || rows<=S1_LAST_ROW)return 0;
+    enum { MIN_WIDENING=12, NORMAL_WIDTH_ERROR=6, TRANSITION_ROWS=3 };
+    int first=-1,changed=0;
+    memcpy(filtered,raw,(unsigned)rows);
+    for(int y=S1_FIRST_ROW;y<=S1_LAST_ROW+1;++y){
+        if(y<=S1_LAST_ROW && raw[y]==3 && fixed_width[y]>=S1_MIN_WIDTH){
+            int extra=(int)right[y]-left[y]-fixed_width[y];
+            if(extra>=MIN_WIDENING && extra>=fixed_width[y]/6){
+                if(first<0)first=y;
+                continue;
+            }
+        }
+        if(first<0)continue;
+        int start=first,end=y-1;
+        first=-1;
+        if(y-start<S1_LOST_ROWS)continue;
+
+        int abrupt=0;
+        for(int direction=-1;direction<=1 && !abrupt;direction+=2){
+            int edge=direction<0?start:end;
+            for(int d=1;d<=TRANSITION_ROWS;++d){
+                int near=edge+direction*d;
+                if(near<0 || near>=rows || raw[near]!=3 ||
+                   fixed_width[near]<S1_MIN_WIDTH)continue;
+                int error=(int)right[near]-left[near]-fixed_width[near];
+                int outer_delta=(int)outer[near]-outer[edge];
+                if(error>=-NORMAL_WIDTH_ERROR && error<=NORMAL_WIDTH_ERROR &&
+                   outer_delta>=-S1_RIGHT_STEP*d && outer_delta<=S1_RIGHT_STEP*d){
+                    abrupt=1;
+                    break;
+                }
+            }
+        }
+        if(!abrupt)continue;
+        for(int row=start;row<=end;++row)filtered[row]&=(uint8_t)~inner_bit;
+        changed=1;
+    }
+    return changed && side_precheck(outer,filtered,rows,3-inner_bit,inner_bit)>0;
+}
+
+/* Scan up from a measured shoulder. Check actual connected white pixels
+ * beyond it: an invalid edge flag alone may mean a black/occluded row.
+ * Use the same signed distances on both sides; reject whole-lane shifts. */
+static int open_lip(const uint8_t *image,int cols,int y,int dir,
+                    const uint8_t *edge,const uint8_t *other)
+{
+    int bit=dir<0?1:2;
+    if(!(img_edge_valid[y]&bit) || !(img_edge_valid[y+1]&bit))return 0;
+    int x=edge[y],delta=x-edge[y+1];
+    if(x<3 || x>=cols-3)return 0;
+    if(delta < -S1_RIGHT_STEP || delta>S1_RIGHT_STEP)return 0;
+    /* Anchor the lip at the first outward motion. Do not count the
+     * ramp length as extra tolerance on the distance between lips. */
+    if((img_edge_valid[y-1]&bit) && dir*((int)edge[y-1]-x)<=0)return 0;
+    int room=dir<0?x+1:cols-x;
+    int step=room<CROSS_OPEN_STEP?room:CROSS_OPEN_STEP;
+    if(step<6)return 0;
+    int good=0;
+    for(int k=1;k<=CROSS_OPEN_RAMP+CROSS_OPEN_ROWS && y-k>=CROSS_OPEN_TOP;++k){
+        int row=y-k;
+        const uint8_t *line=image+row*cols;
+        /* Require widening, not a translation of the whole lane. */
+        int ok=!(img_edge_valid[row]&bit) || dir*((int)edge[row]-x)>=step;
+        if((img_edge_valid[y]&img_edge_valid[row]&(3-bit)) &&
+           dir*((int)other[row]-other[y])>=step)ok=0;
+        if(ok){
+            int black=0;
+            for(int d=-3;d<step;++d)
+                if(!line[x+dir*d] && ++black>1){ok=0;break;}
+        }
+        if(ok){
+            if(++good>=CROSS_OPEN_ROWS)return 1;
+        }else{
+            good=0;
+            if(k>=CROSS_OPEN_RAMP)return 0;
+        }
+    }
+    return 0;
+}
+
+static int paired_openings(const uint8_t *image,int rows,int cols,
+                           const uint8_t *left,const uint8_t *right)
+{
+    int l=-1,r=-1;
+    for(int y=rows-2;y>=CROSS_OPEN_TOP+CROSS_OPEN_ROWS;--y){
+        if(open_lip(image,cols,y,-1,left,right))l=y;
+        if(open_lip(image,cols,y, 1,right,left))r=y;
+        if(l>=0 && r>=0 && (l>=S1_FIRST_ROW || r>=S1_FIRST_ROW) &&
+           l-r<=CROSS_OPEN_GAP && r-l<=CROSS_OPEN_GAP)return 1;
+    }
+    return 0;
+}
+
+/* Normalize both outer edges so the tip is a minimum. Require motion
+ * near the tip as well as along each arm, not just a smooth bend. */
+static int fold_arm(const uint8_t *edge,int bit,int dir,int y,int dy)
+{
+    int last=0,rising=0;
+    for(int k=1;k<=FOLD_ARM;++k){
+        int row=y+dy*k;
+        if(!(img_edge_valid[row]&bit))return 0;
+        int distance=dir*((int)edge[row]-edge[y]);
+        int step=distance-last;
+        if(distance < -1 || step < -1 || step>5)return 0;
+        if(step>0)++rising;
+        if(k==FOLD_ARM/2 && distance<FOLD_RISE/2)return 0;
+        last=distance;
+    }
+    return rising>=FOLD_ARM/2 && last>=FOLD_RISE;
+}
+
+static int outer_fold(const uint8_t *image,int rows,int cols,int side,
+                      const uint8_t *left,const uint8_t *right)
+{
+    const uint8_t *outer=side>0?right:left;
+    const uint8_t *inner=side>0?left:right;
+    int bit=side>0?2:1;
+    for(int y=FOLD_TOP+FOLD_ARM;y+FOLD_ARM<=FOLD_BOTTOM && y+FOLD_ARM<rows;++y){
+        if(!(img_edge_valid[y]&bit) ||
+           !fold_arm(outer,bit,side,y,-1) || !fold_arm(outer,bit,side,y,1))continue;
+        /* The opposite lip must belong to the same near-field junction. */
+        for(int lip=y+FOLD_PAIR_GAP;lip>=y-FOLD_PAIR_GAP && lip>=S1_FIRST_ROW;--lip){
+            if(lip+1<rows && open_lip(image,cols,lip,-side,inner,outer))return 1;
+        }
+    }
+    return 0;
+}
+
 void track_special_process(const uint8_t *image,uint8_t rows,uint8_t cols,
     const uint8_t *left,uint8_t *mid,const uint8_t *right,
     uint8_t control_first,uint8_t control_last)
 {
+    cross_guard=0;
     memset(&marks,0,sizeof(marks));
     /* Do not retain S1 bridge overlays after changing state. */
     memset(cross_draw_flags,0,sizeof(cross_draw_flags));
     s1_result_t observation={0};
     const uint16_t *width=fixed_width;
+    /* Only S1 is reversible. Decide before S1 draws or advances to S2. */
+    if(ring.state==1 && outer_fold(image,rows,cols,g_ring_side,left,right)){
+        finish_ring();
+        opening_hold=CROSS_OPEN_HOLD+1;
+        cross_process(image,rows,cols,left,mid,right,control_first,control_last);
+        if(cross_path_state)opening_hold=0;
+        else cross_guard=1;
+        return;
+    }
     if(ring.state==0){
-        /* 方向判定：两侧各算一个质量分，谁高听谁的，左侧没有优先级；
-         * 两侧都不像时保持上一次方向；连续 SIDE_CONFIRM_FRAMES 帧一致才真正切换。 */
+        uint8_t lf[256],rf[256];
+        const uint8_t *entry_flags=NULL;
+        int side=0;
+        g_ring_side=0;
         if(cross_path_state==0){
-            int q_left  = side_precheck(right,img_edge_valid,(int)rows,2,1);  /* 左环：右直左丢 */
-            int q_right = side_precheck(left, img_edge_valid,(int)rows,1,2);  /* 右环：左直右丢 */
-            int8_t want = g_ring_side;
-            if(q_right>0 && q_right>q_left+SIDE_MARGIN)      want = -1;
-            else if(q_left>0 && q_left>q_right+SIDE_MARGIN)  want = 1;
-            if(want != side_pending){ side_pending = want; side_confirm = 0; }
-            else if(side_confirm < 255) ++side_confirm;
-            if(side_confirm >= SIDE_CONFIRM_FRAMES && g_ring_side != want)
-                g_ring_side = want;
-        }
-        /* 十字优先：只有"像十字"时才跳过环岛识别。
-         * 判据：左右两侧各自都有角点，且**两个下角点都成立**。
-         * 原因：环岛入口上方白带两端都到头时会产生 左上+右上（mask 03），
-         * 有时再补一个右下（mask 11）；这类缺角的组合不是十字，
-         * 不能因此屏蔽环岛入口。真正的十字四个角齐全（mask 15）。 */
-        {
-            // 暂时关闭十字候选保护；恢复时取消下面原逻辑的注释。
-            // int cm = img_cross.corner_mask;
-            // int left_side  = cm & 0x05;         /* 左上 | 左下 */
-            // int right_side = cm & 0x0A;         /* 右上 | 右下 */
-            // int lower_both = (cm & 0x0C) == 0x0C; /* 左下 且 右下 */
-            // int cross_like = (left_side && right_side && lower_both) ? 1 : 0;
-            // if(cross_path_state==0 && !img_cross.detected && !cross_like){
-            if(cross_path_state==0){
-                ring_s1_detect(image,rows,cols,left,right,img_edge_valid,&observation);
-                marks.upper=observation.upper; marks.middle=observation.middle; marks.lower=observation.lower;
-                ring_s1_enter(&ring,rows,cols,&observation);
+            s1_result_t l,r;
+            int lo=filter_opening(1,rows,left,right,img_edge_valid,lf);
+            int ro=filter_opening(-1,rows,left,right,img_edge_valid,rf);
+            /* Both probes read the same raw frame. Only the winner may enter. */
+            g_ring_side=1;
+            ring_s1_detect(image,rows,cols,left,right,lo?lf:img_edge_valid,&l);
+            g_ring_side=-1;
+            ring_s1_detect(image,rows,cols,left,right,ro?rf:img_edge_valid,&r);
+            g_ring_side=0;
+            if(l.confirmed!=r.confirmed)side=l.confirmed?1:-1;
+            else if(!l.confirmed && l.preidentified!=r.preidentified)
+                side=l.preidentified?1:-1;
+            else if(!l.preidentified && !r.preidentified && lo!=ro)
+                side=lo?1:-1;
+            if(side){
+                observation=side>0?l:r;
+                if(side>0 && lo)entry_flags=lf;
+                if(side<0 && ro)entry_flags=rf;
+            }else{
+                /* Ambiguous geometry: keep regular/cross guidance, skip calibration. */
+                observation.preidentified=l.preidentified || r.preidentified;
             }
         }
+        /* Probe both rings before cross reconstruction. Commit at most one
+         * path per frame: a confirmed or active cross owns the centerline.
+         * When a tracked cross ends, side is zero until the next frame. */
+        cross_process(image,rows,cols,left,mid,right,control_first,control_last);
+        if(cross_path_state){
+            opening_hold=0;
+            if(straight_samples<4)straight_samples=0;
+            return;
+        }
+        /* Incomplete junction: veto entry only, never synthesize a cross. */
+        /* Collect evidence before S1 becomes eligible. A partial view on
+         * the next frame must not erase a recently observed pair. */
+        if(paired_openings(image,rows,cols,left,right) ||
+           (side && observation.preidentified && outer_fold(image,rows,cols,side,left,right)))
+            opening_hold=CROSS_OPEN_HOLD+1;
+        else if(opening_hold)--opening_hold;
+        if(opening_hold && side && observation.preidentified){
+            cross_guard=1;
+            if(straight_samples<4)straight_samples=0;
+            return;
+        }
+        if(side){
+            marks.upper=observation.upper; marks.middle=observation.middle; marks.lower=observation.lower;
+            if(ring_s1_enter(&ring,rows,cols,&observation))g_ring_side=(int8_t)side;
+        }
         if(ring.state==0){
-            cross_process(image,rows,cols,left,mid,right,control_first,control_last);
-            if(!cross_path_state && !observation.preidentified)measure_straight(rows,left,right);
+            if(entry_flags){
+                for(int y=S1_FIRST_ROW;y<=S1_LAST_ROW;++y){
+                    if(entry_flags[y]==img_edge_valid[y])continue;
+                    int center=side>0?(int)right[y]-fixed_width[y]/2:(int)left[y]+fixed_width[y]/2;
+                    if(center<0 || center>=cols || !image[y*cols+center])continue;
+                    img_edge_valid[y]=entry_flags[y];
+                    mid[y]=(uint8_t)center;
+                    img_line_valid[y]=1;
+                }
+            }
+            if(!observation.preidentified)measure_straight(rows,left,right);
             else if(straight_samples<4)straight_samples=0;
             return;
         }
@@ -307,7 +532,6 @@ void track_special_process(const uint8_t *image,uint8_t rows,uint8_t cols,
     if(ring.state==2 && ring_s3_entry_update(&entry3,observation.upper.valid)){
         ring.state=3;
     }
-    int entering_four=0;
     if(ring.state==3 || ring.state==RING_STATE_4){
         int row=rows-1;
         while(row>=control_first && (!img_line_valid[row] || mid[row]>=cols ||
@@ -319,7 +543,6 @@ void track_special_process(const uint8_t *image,uint8_t rows,uint8_t cols,
                 row>=control_first?mid[row]:-1,row,&exit_result)){
             reacquire_at_exit(image,rows,cols,left,right,&exit_result);
             if(ring.state==3){
-                entering_four=1;
                 ring.state=RING_STATE_4;
             }
         }
@@ -329,18 +552,12 @@ void track_special_process(const uint8_t *image,uint8_t rows,uint8_t cols,
 
     switch(ring.state){
     case 1: s1_bridge_apply(rows,cols,&observation,left,right,mid);break;
-    case 2:
+    case 2: s2_bridge_apply(image,rows,cols,observation.upper,left,right,mid);break;
     case 3:
-        ring_s2_apply(image,rows,cols,&island,s1_bridge_width,mid,img_line_valid);
+        /* Keep the ordinary centerline computed before special-track processing. */
         break;
     case RING_STATE_4:
     case RING_STATE_5:
-        if(entering_four){
-            ring_s4_bridge_apply(image,rows,cols,marks.shoulder,left,right,img_edge_valid,
-                                 width,mid,img_line_valid,&search.anchor);
-            marks.anchor=search.anchor;
-            break;
-        }
         ring_s4_s5_process(&search,&ring.state,image,rows,cols,&island,marks.shoulder,left,right,
                            img_edge_valid,width,mid,img_line_valid);
         marks.upper=search.upper; marks.candidate=search.candidate;

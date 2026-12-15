@@ -33,7 +33,7 @@ static s1_point_t arc_corner(const int16_t *edge,int h,int window)
                 /* 右环：内岛的左轮廓，极值是 x 的极小值。
                  * 向峰值 x 递减（above>=anear），过峰值后递增（below<=bnear）。 */
                 if(above<anear || below<bnear ||
-                   anear-above>S1_ARC_MAX_STEP || bnear-below>S1_ARC_MAX_STEP){ok=0;break;}
+                   above-anear>S1_ARC_MAX_STEP || below-bnear>S1_ARC_MAX_STEP){ok=0;break;}
                 if(anear<above)++falling;
                 if(bnear<below)++rising;
             }else{
@@ -129,7 +129,7 @@ static s1_point_t find_middle(const uint8_t *im,int h,int w,int ref,int *top_out
     int rightmost=-1,island_top=0;
     int16_t working_edge[256],island_edge[256];
     for(int y=0;y<h;++y)working_edge[y]=island_edge[y]=-1;
-    int x_begin = is_right_side() ? (w/4) : 2;
+    int x_begin = is_right_side() ? (w-w*3/4) : 2;
     int x_end   = is_right_side() ? (w-2) : (w*3/4);
     /* 扫描方向也要镜像：左环从左往右扫，内岛尖端在序列末尾自然结束；
      * 右环从右往左扫，否则内岛与右边框相连时序列会一直延伸到边框，
@@ -197,7 +197,7 @@ void ring_s1_detect(const uint8_t *im,int h,int w,const uint8_t *left,
         if(outer_ok(flags,y) && absolute(outer[y]*256-origin-slope*y)>S1_LINE_RESIDUAL*256)return;
     o->preidentified=1;
     int ref=beststart+bestlen/2;
-    if(is_right_side())o->lower=corner(im,h,w,ref,0,w/4,w-7);
+    if(is_right_side())o->lower=corner(im,h,w,ref,0,w-1-w*3/4,w-7);
     else o->lower=corner(im,h,w,ref,0,6,w*3/4);
     o->lower_missing=!o->lower.valid;
 

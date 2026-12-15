@@ -397,7 +397,6 @@ void track_special_process(const uint8_t *image,uint8_t rows,uint8_t cols,
     if(ring.state==2 && ring_s3_entry_update(&entry3,observation.upper.valid)){
         ring.state=3;
     }
-    int entering_four=0;
     if(ring.state==3 || ring.state==RING_STATE_4){
         int row=rows-1;
         while(row>=control_first && (!img_line_valid[row] || mid[row]>=cols ||
@@ -409,7 +408,6 @@ void track_special_process(const uint8_t *image,uint8_t rows,uint8_t cols,
                 row>=control_first?mid[row]:-1,row,&exit_result)){
             reacquire_at_exit(image,rows,cols,left,right,&exit_result);
             if(ring.state==3){
-                entering_four=1;
                 ring.state=RING_STATE_4;
             }
         }
@@ -425,14 +423,6 @@ void track_special_process(const uint8_t *image,uint8_t rows,uint8_t cols,
         break;
     case RING_STATE_4:
     case RING_STATE_5:
-        if(entering_four){
-            search.rows=rows;
-            search.cols=cols;
-            ring_s4_bridge_apply(image,rows,cols,marks.shoulder,
-                                 width,mid,img_line_valid,&search.anchor,&search.upper_edge);
-            marks.anchor=search.anchor;
-            break;
-        }
         ring_s4_s5_process(&search,&ring.state,image,rows,cols,&island,marks.shoulder,left,right,
                            img_edge_valid,width,mid,img_line_valid);
         marks.upper=search.upper; marks.candidate=search.candidate;

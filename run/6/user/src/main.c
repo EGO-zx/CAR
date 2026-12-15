@@ -88,15 +88,6 @@ uint8_t left_line[MT9V03X_H];
 uint8_t mid_line[MT9V03X_H];
 uint8_t right_line[MT9V03X_H];
 
-/* Special-element control window. Normal tracking uses three bands below. */
-#define STEER_FAR_ROW       52
-#define STEER_MID_ROW       76
-#define STEER_NEAR_ROW      98
-#define STEER_BAND_RADIUS    6
-#define STEER_PREVIEW_LIMIT 10.0f  /* Maximum preview correction in pixels. */
-#if STEER_FAR_ROW - STEER_BAND_RADIUS < 0 || STEER_NEAR_ROW + STEER_BAND_RADIUS >= MT9V03X_H
-#error "Preview bands must be inside the camera image"
-#endif
 #define STEER_LOOKAHEAD_ROW 80
 #define STEER_WINDOW_RADIUS 15
 
@@ -190,56 +181,13 @@ static uint8_t steer_curve_now;    // 1 = 当前弯道档（带迟滞，供参�
 static float   steer_fb_last;      // 上一帧反馈舵量（限速用）
 static uint8_t steer_fb_ok;        // 上一帧反馈舵量是否有效
 
-
+// 三角权重：中心行权重为窗口半径加 1，两端权重为 1，只累计有效行并重新归一化。
+// 双边实测和单边补线均参与；全段无效时返回0，保持上一舵机指令。
 static int control_rows, control_error;
-
-/* Return the weighted support so sparse or reconstructed bands have less say. */
-static int preview_band(int center, float *error)
-{
-    int weighted_sum = 0, support = 0, count = 0;
-    *error = 0.0f;
-    for (int offset = -STEER_BAND_RADIUS; offset <= STEER_BAND_RADIUS; ++offset)
-    {
-        int row = center + offset;
-        if (!img_line_valid[row]) continue;
-        int distance = offset < 0 ? -offset : offset;
-        int weight = (STEER_BAND_RADIUS + 1 - distance) *
-                     (img_line_valid[row] == 2 ? 2 : 1);
-        weighted_sum += ((int)(MT9V03X_W / 2) - mid_line[row]) * weight;
-        support += weight;
-        ++count;
-    }
-    if (count < 3) return 0;
-    control_rows += count;
-    *error = (float)weighted_sum / support;
-    return support;
-}
-
-static int preview_mid_error(float *error)
-{
-    float near_error, mid_error, far_error;
-    int near_weight = 3 * preview_band(STEER_NEAR_ROW, &near_error);
-    int mid_weight = 5 * preview_band(STEER_MID_ROW, &mid_error);
-    int far_weight = 3 * preview_band(STEER_FAR_ROW, &far_error);
-    int base_weight = near_weight + mid_weight;
-    if (!base_weight) return 0;
-
-    float base = (near_weight * near_error + mid_weight * mid_error) / base_weight;
-    float correction = (far_error - base) * far_weight / (base_weight + far_weight);
-    /* An upcoming opposite bend may release steering, but cannot reverse it
-     * while the current lane still gives a clear offset. */
-    correction = constrain_float(correction, -STEER_PREVIEW_LIMIT, STEER_PREVIEW_LIMIT);
-    *error = base + correction;
-    if (base * *error < 0.0f) *error = 0.0f;
-    control_error = (int)*error;
-    return 1;
-}
-
-static int get_weighted_mid_error(float *error, int normal)
+static int get_weighted_mid_error(float *error)
 {
     control_rows = 0;
     control_error = 0;
-    if (normal) return preview_mid_error(error);
     int weighted_error = 0;
     int weight_sum = 0;
     for (int row = STEER_LOOKAHEAD_ROW - STEER_WINDOW_RADIUS;
@@ -328,13 +276,6 @@ static void display_track_image(void)
         int y_kb = STEER_CURVE_FIT_BOTTOM * IMAGE_DISPLAY_H / MT9V03X_H;
         for (int x = IMAGE_DISPLAY_W - 6; x < IMAGE_DISPLAY_W; ++x)
         {
-            if (!ring_current_state() && !cross_path_state)
-            {
-                display_image[STEER_FAR_ROW * IMAGE_DISPLAY_H / MT9V03X_H][x] = RGB565_MAGENTA;
-                display_image[STEER_MID_ROW * IMAGE_DISPLAY_H / MT9V03X_H][x] = RGB565_MAGENTA;
-                display_image[STEER_NEAR_ROW * IMAGE_DISPLAY_H / MT9V03X_H][x] = RGB565_MAGENTA;
-                continue;
-            }
             if (y_ct >= 0 && y_ct < IMAGE_DISPLAY_H) display_image[y_ct][x] = RGB565_MAGENTA;
             if (y_cb >= 0 && y_cb < IMAGE_DISPLAY_H) display_image[y_cb][x] = RGB565_MAGENTA;
         }
@@ -445,6 +386,51 @@ static void display_track_image(void)
 }
 
 #define DISPLAY_FRAME_INTERVAL 4u
+#define WIFI_SCREEN_DISPLAY_INTERVAL 2u
+#define WIFI_SCREEN_SSID     ""  // 填写 2.4 GHz 热点名称即可启用图传
+#define WIFI_SCREEN_PASSWORD ""
+#define WIFI_SCREEN_PC_IP    "192.168.137.1"  // 改为逐飞助手监听的 IPv4
+#define WIFI_SCREEN_PC_PORT  "8080"
+
+static uint8 wifi_screen_init(void)
+{
+    if (WIFI_SCREEN_SSID[0] == '\0') return 0;
+
+    interrupt_global_enable(0);
+    if (wifi_spi_init(WIFI_SCREEN_SSID, WIFI_SCREEN_PASSWORD, WIFI_SPI_STATION))
+    {
+        printf("WiFi screen: join failed\r\n");
+        return 0;
+    }
+
+    if (wifi_spi_connect_tcp_servers(WIFI_SCREEN_PC_IP, WIFI_SCREEN_PC_PORT,
+                                     WIFI_SPI_SERIANET))
+    {
+        printf("WiFi screen: TCP connection failed\r\n");
+        return 0;
+    }
+
+    detector_init(DETECTOR_WIFI_SPI);
+    detector_camera_information_config(DETECTOR_SCC8660, display_image,
+                                       IMAGE_DISPLAY_W, IMAGE_DISPLAY_H);
+    printf("WiFi screen: streaming to %s:%s\r\n",
+           WIFI_SCREEN_PC_IP, WIFI_SCREEN_PC_PORT);
+    return 1;
+}
+
+static void wifi_screen_send(void)
+{
+    // TFT 已发送本帧。逐飞助手的 SCC8660 RGB565 格式高字节在前。
+    for (unsigned y = 0; y < IMAGE_DISPLAY_H; ++y)
+    {
+        for (unsigned x = 0; x < IMAGE_DISPLAY_W; ++x)
+        {
+            uint16_t pixel = display_image[y][x];
+            display_image[y][x] = (uint16_t)((pixel << 8) | (pixel >> 8));
+        }
+    }
+    detector_camera_send();
+}
 
 int main(void)
 {
@@ -452,10 +438,12 @@ int main(void)
     debug_init();                  // 调试端口初始化
     system_delay_ms(300);          // 等待主板其他外设上电完成
 
+    const uint8 wifi_screen_ready = wifi_screen_init();
     Init();
     interrupt_global_enable(0);
 
     unsigned display_due = DISPLAY_FRAME_INTERVAL;
+    unsigned wifi_screen_due = 0;
     while (1)
     {
         //  mt9v03x摄像头
@@ -494,8 +482,7 @@ int main(void)
             // 使用一段有效中线的加权偏差；全段无效时保持上一舵机指令。
             float mid_err;
             /* State 4 also steers from its valid island-based midline. */
-            int normal = ring_current_state() == 0 && cross_path_state == 0;
-            if (get_weighted_mid_error(&mid_err, normal))
+            if (get_weighted_mid_error(&mid_err))
             {
                 int curv_ok = 0;
                 float curv_signed = 0.0f;   /* 左右带符号曲率的平均值 */
@@ -612,6 +599,11 @@ int main(void)
             {
                 display_track_image();
                 display_due = 0;
+                if (wifi_screen_ready && ++wifi_screen_due >= WIFI_SCREEN_DISPLAY_INTERVAL)
+                {
+                    wifi_screen_send();
+                    wifi_screen_due = 0;
+                }
             }
         }
     }

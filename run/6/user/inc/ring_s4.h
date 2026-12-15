@@ -9,9 +9,12 @@
 #define S4_UPPER_CONFIRM_FRAMES 2
 #define S4_BRIDGE_MIN_HEIGHT 3
 
+enum { S4_DYNAMIC, S4_LOCKED, S4_REACQUIRE };
+
 typedef struct {
     s1_point_t anchor; /* 本帧拉线左端，非上拐点候选 */
-    s1_point_t upper_edge; /* 出口上边界的上一帧追踪点 */
+    s1_point_t saved_anchor, saved_shoulder;
+    uint8_t phase, edge_seen;
     s1_point_t candidate; /* 本帧粗定位，只用于限定搜索范围 */
     s1_point_t upper; /* 本帧重新检出的上拐点 */
     s1_point_t last_upper; /* 状态5短时漏检期间保留的搜索中心 */
@@ -28,7 +31,4 @@ void ring_s4_s5_process(s4_search_t *search,uint8_t *state,
     const uint8_t *image,int rows,int cols,const s2_result_t *island,s1_point_t shoulder,
     const uint8_t *left,const uint8_t *right,const uint8_t *edge_valid,const uint16_t *track_width,
     uint8_t *mid,uint8_t *valid);
-void ring_s4_bridge_apply(const uint8_t *image,int rows,int cols,s1_point_t shoulder,
-    const uint16_t *width,
-    uint8_t *mid,uint8_t *valid,s1_point_t *anchor,s1_point_t *upper_edge);
 #endif

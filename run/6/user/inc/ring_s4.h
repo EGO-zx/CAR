@@ -5,6 +5,7 @@
 #define RING_STATE_NORMAL 0u
 #define S5_MISSING_FRAMES 3
 #define S5_BOTTOM_MARGIN 12
+#define S5_MISSING_BOTTOM_MARGIN 18
 #define RING_STATE_5 5u
 #define S4_UPPER_CONFIRM_FRAMES 2
 #define S4_BRIDGE_MIN_HEIGHT 3
@@ -14,7 +15,7 @@ enum { S4_DYNAMIC, S4_LOCKED, S4_REACQUIRE };
 typedef struct {
     s1_point_t anchor; /* 本帧拉线左端，非上拐点候选 */
     s1_point_t saved_anchor, saved_shoulder;
-    uint8_t phase, edge_seen;
+    uint8_t phase;
     s1_point_t candidate; /* 本帧粗定位，只用于限定搜索范围 */
     s1_point_t upper; /* 本帧重新检出的上拐点 */
     s1_point_t last_upper; /* 状态5短时漏检期间保留的搜索中心 */

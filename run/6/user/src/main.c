@@ -96,8 +96,8 @@ uint8_t right_line[MT9V03X_H];
 #endif
 
 /* ===== 要调的参数（就这几个）===== */
-#define STEER_GAIN_STRAIGHT   0.35f   // 直道增益
-#define STEER_GAIN_CURVE      0.50f   // 弯道增益
+#define STEER_GAIN_STRAIGHT   0.30f   // 直道增益
+#define STEER_GAIN_CURVE      0.45f   // 弯道增益
 #define STEER_GAIN_SPECIAL    0.50f   // 环岛单一增益
 #define STEER_CURVE_A_ON      0.004f  // 曲率超过它 → 弯道档
 #define STEER_FF_MAX          2.0f    // 前馈最大打角（度）
@@ -105,14 +105,14 @@ uint8_t right_line[MT9V03X_H];
 /* ===== 基本不用动 ===== */
 #define STEER_FF_CURV_SCALE    62.5f   // 曲率×它归一化，1.0 = 给满 FF_MAX
 #define STEER_KD_STRAIGHT      0.50f   // 直道 D 项，抑制高频摆动
-#define STEER_KD_CURVE         0.25f   // 弯道 D 项（同向会变额外增益）
+#define STEER_KD_CURVE         0.30f   // 弯道 D 项（同向会变额外增益）
 #define STEER_KD_LP            0.50f   // D 项一阶低通
 #define STEER_CURVE_A_OFF      0.0016f // 低于它回直道档（= 0.4×A_ON）
 #define STEER_CURVE_FIT_TOP    75      // 曲率拟合行带上沿（越小越远）
 #define STEER_CURVE_FIT_BOTTOM 100     // 曲率拟合行带下沿
 #define STEER_FF_LP            0.70f   // 前馈一阶低通
 #define STEER_FF_SIGN          (-1.0f) // 前馈方向
-#define STEER_FB_JUMP          8.0f    // 反馈单帧最大变化（削尖峰）
+#define STEER_FB_JUMP          10.0f    // 反馈单帧最大变化（削尖峰）
 
 static float   steer_d_lp;         // D 项低通值
 static float   steer_err_prev;     // 上一帧误差
@@ -201,6 +201,20 @@ static int get_weighted_mid_error(float *error)
         ++control_rows;
         weighted_error += ((int)(MT9V03X_W / 2) - mid_line[row]) * weight;
         weight_sum += weight;
+    }
+    /* A shallow exit can put the entire normal offset below the window.
+     * Tag 4 in S4 identifies the measured-edge phase, not the locked line. */
+    if (weight_sum == 0 && ring_current_state() == 4)
+    {
+        for (int row = STEER_LOOKAHEAD_ROW + STEER_WINDOW_RADIUS + 1;
+             row < MT9V03X_H; ++row)
+        {
+            if (img_line_valid[row] != 4) continue;
+            int weight = MT9V03X_H - row;
+            weighted_error += ((int)(MT9V03X_W / 2) - mid_line[row]) * weight;
+            weight_sum += weight;
+            ++control_rows;
+        }
     }
     if (weight_sum == 0) return 0;
     *error = (float)weighted_error / weight_sum;
@@ -387,9 +401,9 @@ static void display_track_image(void)
 
 #define DISPLAY_FRAME_INTERVAL 4u
 #define WIFI_SCREEN_DISPLAY_INTERVAL 2u
-#define WIFI_SCREEN_SSID     ""  // 填写 2.4 GHz 热点名称即可启用图传
-#define WIFI_SCREEN_PASSWORD ""
-#define WIFI_SCREEN_PC_IP    "192.168.137.1"  // 改为逐飞助手监听的 IPv4
+#define WIFI_SCREEN_SSID     "15"  // 填写 2.4 GHz 热点名称即可启用图传
+#define WIFI_SCREEN_PASSWORD "zxzx123456"
+#define WIFI_SCREEN_PC_IP    "10.104.70.17"  // 改为逐飞助手监听的 IPv4
 #define WIFI_SCREEN_PC_PORT  "8080"
 
 static uint8 wifi_screen_init(void)

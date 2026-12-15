@@ -52,6 +52,21 @@ static int clipped_upper(const uint8_t *image,int cols,int x,int y,int inward)
     return 1;
 }
 
+/* The connected road must open outward below the tip. At the frame
+ * edge only the visible part of the five-pixel step can be measured. */
+static int upper_step(const int16_t *edge,int rows,int cols,int x,int y,int inward)
+{
+    if(y<0 || y+3>=rows)return 0;
+    int before=x+inward;
+    int available=inward>0?before:cols-1-before;
+    int required=available<5?available:5;
+    for(int k=1;k<=3;++k){
+        int after=edge[y+k];
+        if(after<0 || (before-after)*inward<required)return 0;
+    }
+    return 1;
+}
+
 static s1_point_t search_upper(const uint8_t *image,int rows,int cols,
                                const s2_result_t *island,s1_point_t previous,
                                s1_point_t *candidate,const uint8_t *mid,const uint8_t *valid)
@@ -69,6 +84,8 @@ static s1_point_t search_upper(const uint8_t *image,int rows,int cols,
     }
 
     int right_side = (g_ring_side < 0);
+    const int16_t *edge=right_side?lane_right:lane_left;
+    int inward=right_side?-1:1;
     int first_detection=!previous.valid;
     int first_x=1,last_x=cols-2;
     int first_y=4,last_y=limit-1;
@@ -98,7 +115,7 @@ static s1_point_t search_upper(const uint8_t *image,int rows,int cols,
             }else{
                 if(row[x] || row[x-1] || !row[x+1] || !image[(y+1)*cols+x])continue;
             }
-            if(lane_left[y+1]<0 || x<lane_left[y+1] || x>lane_right[y+1])continue;
+            if(edge[y]!=x+inward || !upper_step(edge,rows,cols,x,y,inward))continue;
             s1_point_t seed={(int16_t)x,(int16_t)y,1};
             if(!candidate->valid)*candidate=seed;
 
@@ -118,8 +135,9 @@ static s1_point_t search_upper(const uint8_t *image,int rows,int cols,
             if(!measured.valid || measured.y<y-3 || measured.y>y+3)continue;
             /* The shared score can tie across the horizontal lip. Keep the
              * verified endpoint instead of moving several columns along it. */
-            if(measured.y==y && measured.x!=x && x>=2 && x<=cols-3 &&
-               clipped_upper(image,cols,x,y,right_side?-1:1))measured=seed;
+            if(measured.y==y)measured=seed;
+            else if(edge[measured.y]!=measured.x+inward ||
+                    !upper_step(edge,rows,cols,measured.x,measured.y,inward))continue;
             if(first_detection && (measured.x<first_x || measured.x>last_x || measured.y>last_y))continue;
             int below=measured.y+1;
             if(lane_left[below]<0 || measured.x<lane_left[below] || measured.x>lane_right[below])continue;
@@ -192,26 +210,26 @@ static void apply_exit_bridge(const uint8_t *image,int rows,int cols,s1_point_t 
     }
 }
 
-/* Follow the road cap where it meets the outer frame. A few sensor
- * columns can stay white at the border. Require support on three columns. */
-static int exit_edge_at_bottom(s4_search_t *search,const uint8_t *image,int rows,int cols)
+/* Last black row above the road at the outer frame. Require three
+ * adjacent columns below row 80 on a 120-row image. */
+static int exit_edge_below_threshold(const uint8_t *image,int rows,int cols)
 {
+    const int threshold=rows*2/3;
     int inward=g_ring_side<0?1:-1;
     int side=inward>0?0:cols-1;
-    int visible=0,touching=0;
+    int support=0;
     for(int offset=0;offset<8;++offset){
         int x=side+offset*inward;
         int y=rows-1;
-        while(y>=2 && image[y*cols+x])--y;
-        int cap=y>=2 && !image[y*cols+x] && !image[(y-1)*cols+x] &&
-                !image[(y-2)*cols+x];
-        visible=cap && y<rows-1 ? visible+1 : 0;
-        touching=cap && y==rows-1 ? touching+1 : 0;
-        if(visible>=3)search->edge_seen=1;
-        if(touching<3 || !search->edge_seen)continue;
+        while(y>threshold && image[y*cols+x])--y;
+        if(y<=threshold || image[(y-1)*cols+x] || image[(y-2)*cols+x]){
+            support=0;
+            continue;
+        }
+        if(++support<3)continue;
+        if(y<rows-1)return 1;
 
-        /* A skipped frame may put the intersection well inside the bottom row.
-         * Require a road opening inward so a black frame cannot trigger S4_3. */
+        /* A fast turn can carry the intersection onto the bottom edge. */
         int white=0;
         const uint8_t *bottom=image+(rows-1)*cols;
         for(int i=offset+1;i<cols;++i){
@@ -219,7 +237,6 @@ static int exit_edge_at_bottom(s4_search_t *search,const uint8_t *image,int rows
                 if(++white>=6)return 1;
             }else white=0;
         }
-        return 0;
     }
     return 0;
 }
@@ -246,6 +263,48 @@ static void locked_line(const s4_search_t *search,const uint8_t *image,int rows,
     }
 }
 
+/* Offset the outer contour by the calibrated half-width in image pixels.
+ * On each output row, the inward envelope of equal-radius circles gives
+ * the normal offset, including rows below a shallow visible edge. */
+static void normal_midline(const uint8_t *image,int rows,int cols,
+                           const uint16_t *width,uint8_t *mid,uint8_t *valid)
+{
+    int16_t left[256],right[256];
+    approach_spans(image,rows,cols,mid,valid,left,right);
+    memset(valid,0,(unsigned)rows);
+    int mirror=g_ring_side<0;
+    int16_t edge[256];
+    for(int y=0;y<rows;++y){
+        /* Work in left-ring coordinates. The frame itself is not an edge. */
+        edge[y]=-1;
+        if(left[y]<0)continue;
+        int x=mirror?cols-left[y]:right[y]+1;
+        if(x<cols)edge[y]=(int16_t)x;
+    }
+
+    for(int y=0;y<rows;++y){
+        if(left[y]<0 || width[y]<S1_MIN_WIDTH || width[y]>2*cols)continue;
+        int radius=width[y]/2;
+        int dx=radius,center=cols;
+        for(int dy=0;dy<=radius && dy<rows;++dy){
+            /* dx = floor(sqrt(radius^2 - dy^2)), monotone in dy. */
+            while(dx*dx+dy*dy>radius*radius)--dx;
+            for(int sign=-1;sign<=1;sign+=2){
+                int src=y+sign*dy;
+                if(src<0 || src>=rows || edge[src]<0)continue;
+                if((src==0 || edge[src-1]<0) && (src+1==rows || edge[src+1]<0))continue;
+                int candidate=edge[src]-dx;
+                if(candidate<center)center=candidate;
+            }
+        }
+        if(center<0 || center>=cols)continue;
+        int x=mirror?cols-1-center:center;
+        if(x<left[y] || x>right[y])continue;
+        mid[y]=(uint8_t)x;
+        valid[y]=4;
+    }
+}
+
 void ring_s4_s5_process(s4_search_t *search,uint8_t *state,
     const uint8_t *image,int rows,int cols,const s2_result_t *island,s1_point_t shoulder,
     const uint8_t *left,const uint8_t *right,const uint8_t *flags,const uint16_t *width,
@@ -268,7 +327,6 @@ void ring_s4_s5_process(s4_search_t *search,uint8_t *state,
         }
         if(!image || !width || !mid || !valid || !flags || !left || !right ||
            rows<16 || rows>256 || cols<32 || cols>256)return;
-        int at_bottom=exit_edge_at_bottom(search,image,rows,cols);
         if(search->phase==S4_DYNAMIC){
             if(shoulder.valid){
                 /* Keep ordinary guidance until a usable bridge exists. */
@@ -287,13 +345,12 @@ void ring_s4_s5_process(s4_search_t *search,uint8_t *state,
                     locked_line(search,image,rows,cols,width,mid,valid);
                 return;
             }
-            if(search->saved_anchor.valid)search->phase=S4_LOCKED;
-            else if(at_bottom)search->phase=S4_REACQUIRE;
-            else return;
+            if(!search->saved_anchor.valid)return;
+            search->phase=S4_LOCKED;
         }
         if(search->phase==S4_LOCKED){
             locked_line(search,image,rows,cols,width,mid,valid);
-            if(at_bottom)search->phase=S4_REACQUIRE;
+            if(exit_edge_below_threshold(image,rows,cols))search->phase=S4_REACQUIRE;
             return;
         }
         s1_point_t previous=search->upper;
@@ -315,7 +372,9 @@ void ring_s4_s5_process(s4_search_t *search,uint8_t *state,
         if(search->upper.valid){
             search->last_upper=search->upper;
             search->missing_frames=0;
-        }else ++search->missing_frames;
+        }else if(search->missing_frames<S5_MISSING_FRAMES){
+            ++search->missing_frames;
+        }
     }else{
         search->upper.valid=0;
         search->candidate.valid=0;
@@ -324,12 +383,17 @@ void ring_s4_s5_process(s4_search_t *search,uint8_t *state,
     {
         if(*state==RING_STATE_5 && !entering_s5 &&
            ((search->upper.valid && search->upper.y>=rows-S5_BOTTOM_MARGIN) ||
-            search->missing_frames>=S5_MISSING_FRAMES)){
+            (search->missing_frames>=S5_MISSING_FRAMES &&
+             search->last_upper.valid && search->last_upper.y>=rows-S5_MISSING_BOTTOM_MARGIN))){
             *state=RING_STATE_NORMAL;
             memset(search,0,sizeof(*search));
             return; /* 本帧普通巡线已经生成中线，直接交还控制。 */
         }
-        /* S4 recovery and S5 share the measured outer edge. */
+        if(*state==RING_STATE_4){
+            normal_midline(image,rows,cols,width,mid,valid);
+            return;
+        }
+        /* S5 follows the measured outer edge row by row. */
         uint8_t outer_flags[256]={0};
         if(flags && rows>0 && rows<=256){
             int outer_bit=g_ring_side<0?1:2;

@@ -43,9 +43,9 @@ def check():
             assert run.state == 1 and run.ring == 0
         run = machine(integrated=True)
         run(flip(staggered()))
-        for _ in range(3):
-            run(flip(approach(52, 68)))
-            assert run.ring == run.state == 0
+        # Hold exactly one frame after the last paired opening.
+        run(flip(approach(52, 68)))
+        assert run.ring == run.state == 0
         run(flip(approach(52, 68)))
         assert run.ring == 1
         # Identical partial and complete cross after different approach histories.

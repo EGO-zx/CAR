@@ -15,7 +15,7 @@ int8_t ring_side_value(void) { return g_ring_side; }
 #define CROSS_OPEN_STEP    12   /* outward displacement in pixels */
 #define CROSS_OPEN_GAP     20   /* maximum vertical separation of the lips */
 #define CROSS_OPEN_TOP     28   /* exclude distant background */
-#define CROSS_OPEN_HOLD    3   /* bridge brief losses, no delay on clean rings */
+#define CROSS_OPEN_HOLD    1   /* bridge brief losses, no delay on clean rings */
 #define CROSS_OPEN_RAMP    6   /* rows allowed for a sloping lip */
 #define FOLD_TOP       35
 #define FOLD_BOTTOM   105

@@ -102,8 +102,6 @@ uint8_t right_line[MT9V03X_H];
 #endif
 
 /* ===== 要调的参数（就这几个）===== */
-#define STEER_HEADING_GAIN  0.0f    // 局部航向增益，设 0 关闭
-#define STEER_HEADING_MAX   4.0f    // 航向附加舵角上限（度）
 #define STEER_GAIN_STRAIGHT   0.30f   // 直道增益
 #define STEER_GAIN_CURVE      0.45f   // 弯道增益
 #define STEER_GAIN_SPECIAL    0.45f   // 环岛单一增益
@@ -193,34 +191,6 @@ static uint8_t steer_fb_ok;        // 上一帧反馈舵量是否有效
 // 三角权重：中心行权重11，两端权重1；只累计有效行并重新归一化。
 // 双边实测和单边补线均参与；全段无效时返回0，保持上一舵机指令。
 static int control_rows, control_error;
-/* Symmetric pairs cancel a constant offset and even-order curvature.
- * Use lane-width units before differencing to reduce perspective bias.
- * Positive when the lane points left ahead, like positive mid_err. */
-static __attribute__((noinline)) float heading_feedback(void)
-{
-    const int c=STEER_LOOKAHEAD_ROW;
-    float slopes[STEER_WINDOW_RADIUS+1];
-    int count=0;
-    for(int d=5;d<=STEER_WINDOW_RADIUS;++d){
-        int f=c-d,n=c+d;
-        if(img_line_valid[f]!=2 || img_line_valid[n]!=2 ||
-           img_edge_valid[f]!=3 || img_edge_valid[n]!=3)continue;
-        int wf=(int)right_line[f]-left_line[f],wn=(int)right_line[n]-left_line[n];
-        if(wf<12 || wn<12 || wf>2*wn || wn>2*wf)continue;
-        float far_x=((int)left_line[f]+right_line[f]-2*(MT9V03X_W/2))*0.5f/wf;
-        float near_x=((int)left_line[n]+right_line[n]-2*(MT9V03X_W/2))*0.5f/wn;
-        float slope=(near_x-far_x)*(wn+wf)/(4.0f*d);
-        int i=count++;
-        while(i>0 && slopes[i-1]>slope){slopes[i]=slopes[i-1];--i;}
-        slopes[i]=slope;
-    }
-    if(count<4)return 0.0f;
-    float median=0.5f*(slopes[count/2]+slopes[(count-1)/2]);
-    if(slopes[3*count/4]-slopes[count/4]>0.45f)return 0.0f;
-    float angle=STEER_HEADING_GAIN*median;
-    return MAX(-STEER_HEADING_MAX,MIN(STEER_HEADING_MAX,angle));
-}
-
 static int get_weighted_mid_error(float *error)
 {
     control_rows = 0;
@@ -584,11 +554,7 @@ int main(void)
                 /* 反馈部分只削"异常跳变"：正常入弯每帧 4~6 不受影响，
                  * 单帧毛刺（跳十几）被截到 8。前馈走另一条路，不参与限速。 */
                 {
-                    float heading=0.0f;
-                    if(STEER_HEADING_GAIN>0.0f && zebra_eligible && !img_cross.detected &&
-                       !img_zebra.candidate && !img_zebra.detected && !zebra_stop_requested)
-                        heading=heading_feedback();
-                    float fb = mid_err * steer_kp + err_d * steer_kd + heading;
+                    float fb = mid_err * steer_kp + err_d * steer_kd;
                     if (!steer_fb_ok)
                     {
                         steer_fb_last = fb;

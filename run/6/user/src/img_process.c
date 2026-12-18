@@ -26,9 +26,10 @@
 #define ZEBRA_MIN_ROWS 3
 #define ZEBRA_PARTIAL_ROWS 5
 #define ZEBRA_ANCHOR_DISTANCE 24
-#define ZEBRA_CONFIRM_FRAMES 3
+#define ZEBRA_CONFIRM_FRAMES 2
 #define ZEBRA_RELEASE_FRAMES 5
-#define ZEBRA_FRAME_DY 24
+#define ZEBRA_FRAME_DY_MIN (-8)
+#define ZEBRA_FRAME_DY_MAX 70
 #define ZEBRA_FRAME_DX 16
 img_zebra_info_t img_zebra;
 volatile uint8_t zebra_stop_requested;
@@ -188,7 +189,8 @@ void zebra_detect(const uint8_t *image, uint8_t rows, uint8_t cols,
         int y = (img_zebra.top + img_zebra.bottom) / 2;
         int x = (img_zebra.left + img_zebra.right) / 2;
         int width = img_zebra.right - img_zebra.left + 1;
-        int same = zebra_abs(y - zebra_prev_y) <= ZEBRA_FRAME_DY &&
+        int dy = y - zebra_prev_y; /* Positive toward the bottom of the image. */
+        int same = dy >= ZEBRA_FRAME_DY_MIN && dy <= ZEBRA_FRAME_DY_MAX &&
                    zebra_abs(x - zebra_prev_x) <= ZEBRA_FRAME_DX &&
                    width * 2 >= zebra_prev_width && width <= zebra_prev_width * 2;
         if (!same) { hits = 0; latched = 0; }

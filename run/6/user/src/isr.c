@@ -37,7 +37,7 @@
 #include "isr.h"
 #include "main.h"
 
-#define MOTOR_DIFF_MAX_REDUCTION 0.06f  // 内轮最大降速比例，0 关闭差速
+#define MOTOR_DIFF_MAX_REDUCTION 0.04f  // 内轮最大降速比例，0 关闭差速
 #define MOTOR_DIFF_RISE_PER_TICK 0.01f  // 每 10 ms 最多增加的降速比例
 #define MOTOR_DIFF_DEADBAND_DEG   2.0f  // 舵角死区，单位：度
 #define MOTOR_DIFF_FULL_DEG      15.0f  // 达到最大降速的舵角，单位：度

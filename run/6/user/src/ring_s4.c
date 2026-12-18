@@ -305,6 +305,18 @@ static void normal_midline(const uint8_t *image,int rows,int cols,
     }
 }
 
+/* Count measured two-edge rows before S5 replaces the ordinary midline. */
+#define S5_RECOVERY_MIN_ROWS 24
+static int s5_lane_recovered(int rows,const uint8_t *flags,const uint8_t *valid)
+{
+    int count=0;
+    if(!flags || !valid)return 0;
+    for(int y=rows/2;y<rows;++y){
+        if(valid[y]==2 && (flags[y]&3u)==3u && ++count>=S5_RECOVERY_MIN_ROWS)return 1;
+    }
+    return 0;
+}
+
 void ring_s4_s5_process(s4_search_t *search,uint8_t *state,
     const uint8_t *image,int rows,int cols,const s2_result_t *island,s1_point_t shoulder,
     const uint8_t *left,const uint8_t *right,const uint8_t *flags,const uint16_t *width,
@@ -384,7 +396,8 @@ void ring_s4_s5_process(s4_search_t *search,uint8_t *state,
         if(*state==RING_STATE_5 && !entering_s5 &&
            ((search->upper.valid && search->upper.y>=rows-S5_BOTTOM_MARGIN) ||
             (search->missing_frames>=S5_MISSING_FRAMES &&
-             search->last_upper.valid && search->last_upper.y>=rows-S5_MISSING_BOTTOM_MARGIN))){
+             ((search->last_upper.valid && search->last_upper.y>=rows-S5_MISSING_BOTTOM_MARGIN) ||
+              s5_lane_recovered(rows,flags,valid))))){
             *state=RING_STATE_NORMAL;
             memset(search,0,sizeof(*search));
             return; /* 本帧普通巡线已经生成中线，直接交还控制。 */

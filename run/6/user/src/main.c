@@ -102,11 +102,11 @@ uint8_t right_line[MT9V03X_H];
 #endif
 
 /* ===== 要调的参数（就这几个）===== */
-#define STEER_HEADING_GAIN  6.0f    // 局部航向增益，设 0 关闭
+#define STEER_HEADING_GAIN  0.0f    // 局部航向增益，设 0 关闭
 #define STEER_HEADING_MAX   4.0f    // 航向附加舵角上限（度）
 #define STEER_GAIN_STRAIGHT   0.30f   // 直道增益
-#define STEER_GAIN_CURVE      0.50f   // 弯道增益
-#define STEER_GAIN_SPECIAL    0.40f   // 环岛单一增益
+#define STEER_GAIN_CURVE      0.45f   // 弯道增益
+#define STEER_GAIN_SPECIAL    0.45f   // 环岛单一增益
 #define STEER_CURVE_A_ON      0.004f  // 曲率超过它 → 弯道档
 #define STEER_FF_MAX          3.0f    // 前馈最大打角（度）
 
@@ -578,7 +578,7 @@ int main(void)
                 else
                 {
                     steer_kp = STEER_GAIN_SPECIAL;
-                    steer_kd = 0.0f;
+                    steer_kd = 0.5f;
                 }
 
                 /* 反馈部分只削"异常跳变"：正常入弯每帧 4~6 不受影响，

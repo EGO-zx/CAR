@@ -104,7 +104,7 @@ uint8_t right_line[MT9V03X_H];
 /* ===== 要调的参数（就这几个）===== */
 #define STEER_GAIN_STRAIGHT   0.30f   // 直道增益
 #define STEER_GAIN_CURVE      0.45f   // 弯道增益
-#define STEER_GAIN_SPECIAL    0.45f   // 环岛单一增益
+#define STEER_GAIN_SPECIAL    0.40f   // 环岛单一增益
 #define STEER_CURVE_A_ON      0.004f  // 曲率超过它 → 弯道档
 #define STEER_FF_MAX          3.0f    // 前馈最大打角（度）
 

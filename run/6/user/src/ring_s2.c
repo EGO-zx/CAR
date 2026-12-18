@@ -112,28 +112,49 @@ int ring_s2_detect(s2_tracker_t *t,const uint8_t *im,int h,int w,s2_result_t *o)
     }
     return failed(t);
 }
+
+static int island_normal_x(const int16_t *edge,int rows,int cols,int y,int radius)
+{
+    int dx=radius,center=cols;
+    for(int dy=0;dy<=radius && dy<rows;++dy){
+        /* dx = floor(sqrt(radius^2 - dy^2)), monotone in dy. */
+        while(dx*dx+dy*dy>radius*radius)--dx;
+        for(int sign=-1;sign<=1;sign+=2){
+            int src=y+sign*dy;
+            if(src<0 || src>=rows || edge[src]<0)continue;
+            if((src==0 || edge[src-1]<0) && (src+1==rows || edge[src+1]<0))continue;
+            int candidate=edge[src]-dx;
+            if(candidate<center)center=candidate;
+        }
+    }
+    return center;
+}
+
 void ring_s2_apply(const uint8_t *im,int h,int w,const s2_result_t *o,
                     const uint16_t *widths,uint8_t *mid,uint8_t *valid)
 {
     if(!valid || h<1 || h>256)return;
     memset(valid,0,(unsigned)h);
     if(!im || !o || !widths || !mid || w<1 || w>256 || !o->found || o->rows!=h || o->cols!=w)return;
+    int16_t edge[256];
+    int mirror=g_ring_side>0;
     for(int y=0;y<h;++y){
-        int l=o->edge[y],width=widths[y],m,clear=1;
-        if(!o->edge_valid[y] || l>=w || width<6 || width>w*2 || im[y*w+l])continue;
-        if(g_ring_side<0)
-        {
-            /* 右侧环岛：内岛在右，中线在它左边 */
-            m=l-width/2;
-            if(m<0)continue;
-            for(int x=m;x<l;++x)if(!im[y*w+x]){clear=0;break;}
+        int x=o->edge[y];
+        edge[y]=-1;
+        if(o->edge_valid[y] && x<w && !im[y*w+x])
+            edge[y]=mirror?w-1-x:x;
+    }
+    for(int y=0;y<h;++y){
+        if(edge[y]<0 || widths[y]<6 || widths[y]>2*w)continue;
+        int center=island_normal_x(edge,h,w,y,widths[y]/2);
+        if(center<0 || center>=edge[y])continue;
+        int m=mirror?w-1-center:center;
+        int step=mirror?1:-1;
+        int x=o->edge[y]+step;
+        while(x!=m && im[y*w+x])x+=step;
+        if(x==m && im[y*w+m]){
+            mid[y]=(uint8_t)m;
+            valid[y]=5;
         }
-        else
-        {
-            m=l+width/2;
-            if(m>=w)continue;
-            for(int x=l+1;x<=m;++x)if(!im[y*w+x]){clear=0;break;}
-        }
-        if(clear){mid[y]=(uint8_t)m;valid[y]=5;}
     }
 }

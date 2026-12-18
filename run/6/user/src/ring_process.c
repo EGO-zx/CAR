@@ -531,6 +531,7 @@ void track_special_process(const uint8_t *image,uint8_t rows,uint8_t cols,
     if(ring.state==1 && opening_closed(image,rows,cols))ring.state=2;
     if(ring.state==2 && ring_s3_entry_update(&entry3,observation.upper.valid)){
         ring.state=3;
+        blind_box_enter_s3(); // 同帧检查出口前记录入环事件
     }
     if(ring.state==3 || ring.state==RING_STATE_4){
         int row=rows-1;

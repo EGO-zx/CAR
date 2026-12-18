@@ -37,7 +37,7 @@
 #include "isr.h"
 #include "main.h"
 
-#define MOTOR_DIFF_MAX_REDUCTION 0.04f  // 内轮最大降速比例，0 关闭差速
+#define STRAIGHT_SPEED_BONUS 25.0f
 #define MOTOR_DIFF_RISE_PER_TICK 0.01f  // 每 10 ms 最多增加的降速比例
 #define MOTOR_DIFF_DEADBAND_DEG   2.0f  // 舵角死区，单位：度
 #define MOTOR_DIFF_FULL_DEG      15.0f  // 达到最大降速的舵角，单位：度
@@ -46,6 +46,7 @@
 volatile uint32 motor_pwm_snapshot;
 volatile uint32 motor_sample_id;
 volatile int motor_target_display;
+volatile uint8_t boost_mode_display;
 volatile int16 encoder_data_1 = 0;
 volatile int16 encoder_data_2 = 0;
 int16 encoder_data_3 = 0;
@@ -66,7 +67,7 @@ static float motor_diff_update(float steer)
 
     float fraction = (angle - MOTOR_DIFF_DEADBAND_DEG) /
                      (MOTOR_DIFF_FULL_DEG - MOTOR_DIFF_DEADBAND_DEG);
-    float desired = MIN(fraction, 1.0f) * MOTOR_DIFF_MAX_REDUCTION;
+    float desired = MIN(fraction, 1.0f) * motor_diff_limit;
     if (steer < 0.0f) desired = -desired;
 
     if (desired * motor_diff_reduction < 0.0f)
@@ -115,7 +116,18 @@ void PIT_IRQHandler(void)
             enc_distance += (d1 + d2) * 0.5f;
         }
 
+        // C27 open = pulled high. Require two closed samples; release immediately.
+        static uint8_t was_closed;
+        uint8_t closed = (gpio_get_level(C27) == GPIO_LOW);
+        boost_mode_display = closed && was_closed;
+        was_closed = closed;
         float target = zebra_motor_target(speed_target);
+        if (straight_boost_ticks)
+        {
+            --straight_boost_ticks;
+            if (boost_mode_display && target > 0.0f && !zebra_stop_requested && blind_box_state < BOX_IN_RING)
+                target += STRAIGHT_SPEED_BONUS;
+        }
         float differential = target > 0.0f && !zebra_stop_requested
             ? motor_diff_update(motor_diff_steer) : motor_diff_update(0.0f);
         if (target <= 0.0f)

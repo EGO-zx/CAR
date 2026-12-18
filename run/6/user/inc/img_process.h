@@ -51,7 +51,11 @@ extern uint8_t zebra_draw_flags[256];
 void zebra_process(const uint8_t *image, uint8_t rows, uint8_t cols,
                    const uint8_t *left, uint8_t *mid, const uint8_t *right);
 
-// 主循环置位，10 ms 电机中断执行减速。
+enum { BOX_LAP1, BOX_WAIT_RING, BOX_IN_RING, BOX_STOP };
+extern volatile uint8_t blind_box_state;
+void blind_box_config(uint8_t enabled, uint32_t counts);
+void blind_box_enter_s3(void);
+// 主循环或里程判断置位，10 ms 电机中断执行减速。
 extern volatile uint8_t zebra_stop_requested;
 extern uint8_t zebra_pass_count;
 void zebra_race_update(uint8_t eligible);

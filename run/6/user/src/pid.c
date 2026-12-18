@@ -1,8 +1,8 @@
 #include "pid.h"
 
 // 电机PID初始化参数
-float speed_KP = 10, speed_KI = 0.5,speed_KD = 0.0, speed_IMAX = 5000.0, speed_OUTMAX = 2600.0;
-float speed_target = 240.0; // 每 10 ms 编码器计数
+float speed_KP = 10, speed_KI = 0.5,speed_KD = 0.0, speed_IMAX = 5000.0, speed_OUTMAX = 0.0;
+volatile float speed_target = 0.0; // 每 10 ms 编码器计数
 float speed_real = 0.0;
 float speed_pwm = 0.0;
 

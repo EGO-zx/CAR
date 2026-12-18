@@ -63,6 +63,9 @@ def machine(process=False, race=False):
         call('zebra_motor_target', (bits,), ())
         return unpack('<f', pack('<I', uc.reg_read(UC_ARM_REG_S0)))[0]
 
+    run.call = lambda name, *args: call(name, args, ())
+    run.box = lambda: uc.mem_read(symbols['blind_box_state'], 1)[0]
+    run.distance = lambda x: uc.mem_write(symbols['enc_distance'], pack('<f', x))
     run.motor_target = motor_target
     return run
 
@@ -89,13 +92,20 @@ def check():
         run = machine()
         frame = track(**kwargs)
         a, b, c = run(frame), run(frame), run(frame)
-        assert a[0] == 1 and a[1] == b[1] == 0 and c[1] == 1, (kwargs, a, b, c)
+        assert a[0] == 1 and a[1] == 0 and b[1] == c[1] == 1, (kwargs, a, b, c)
         assert c[2] == kwargs.get('n', 7)
         blank = track(height=0)
         for _ in range(4):
             assert run(blank)[1] == 1
         assert run(blank)[1] == 0
     print('PASS: near/far, 1-pixel stripes, six visible stripes, slant, confirmation and release')
+    for dy, expected in ((-9, 0), (-8, 1), (70, 1), (71, 0)):
+        run = machine(race=True)
+        assert run(track(top=30))[1] == 0
+        result = run(track(top=30 + dy))
+        assert result[0] and result[1] == expected, (dy, result)
+        assert run.race == (expected, 0), (dy, run.race)
+    print('PASS: two-frame confirmation and vertical displacement boundaries')
     for frame in (track(n=4), track(n=8), track(height=1), track(n=6, height=3),
                   track(height=0), bytes(22560), bytes([255]) * 22560, scene(),
                   track(shift=70)):
@@ -172,6 +182,35 @@ def check_race():
     print('PASS: start crossing, rearm, second crossing, dropout rejection, latched stop')
 
 
+def check_box():
+    for offset in (0, 100):
+        run = machine(race=True)
+        run.call('blind_box_config', 1, offset)
+        run.call('zebra_reset_counters')
+        for _ in range(3): run(track())
+        run.call('blind_box_enter_s3')
+        assert run.race == (1, 0) and run.box() == 0
+        for _ in range(12): run(track(height=0))
+        for _ in range(3): run(track())
+        for _ in range(15): run(track(height=0))
+        for _ in range(3): run(track())
+        assert run.race == (2, 0) and run.box() == 1 and run.motor_target(260) == 260
+        run.distance(5000)
+        run.call('blind_box_enter_s3')
+        if offset:
+            run.distance(5099)
+            assert run.motor_target(260) == 260 and run.box() == 2
+            run.call('blind_box_enter_s3')
+            run.distance(5100)
+        assert run.motor_target(260) == 130 and run.box() == 3
+        assert run.motor_target(260) == run.motor_target(260) == 0
+        run.call('zebra_reset_counters')
+        run(track(height=0))
+        assert run.race == (0, 0) and run.box() == 0 and run.motor_target(260) == 260
+    print('PASS: blind box lap gate, first S3, distance, lock and reset')
+
+
 if __name__ == '__main__':
     check()
     check_race()
+    check_box()

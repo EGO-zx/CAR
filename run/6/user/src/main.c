@@ -43,6 +43,23 @@ volatile float motor_diff_steer;
 //float dir_kd = 0.8;      // 方向微分，新增的
 //float last_mid_err = 0;  // 上一次的偏差，Kd要用
 
+typedef struct {
+    char label;
+    int row, fit_top, fit_bottom;
+    float target, pwm_limit, diff_limit, curve_p, curve_d, ring_p, ff_max;
+} drive_profile_t;
+
+static const drive_profile_t profiles[] = {
+    //     row   fit     target   PWM    diff   curve P/D   ring P  FF
+    {'L',  75,  75,100,   220,   2600,  0.02f, 0.40f,0.50f, 0.35f, 2.0f},
+    {'M',  75,  70, 95,   240,   2800,  0.04f, 0.45f,0.50f, 0.45f, 2.0f},
+    {'H',  72,  67, 92,   260,   3000,  0.04f, 0.50f,0.60f, 0.45f, 3.0f}
+};
+static const drive_profile_t *gear;
+volatile float motor_diff_limit;
+volatile uint8_t straight_boost_ticks;
+static void select_gear(const drive_profile_t *next);
+
 void Init()
 {
 
@@ -80,9 +97,11 @@ void Init()
     key_init(10);
 
     // PID初始化
+    select_gear(&profiles[1]); // Power on in M (240)
     My_Pid_Init();
 
     // 定时器0初始化，10ms可调
+    gpio_init(C27, GPI, GPIO_HIGH, GPI_PULL_UP);
     pit_ms_init(PIT_CH0, 10);
 }
 
@@ -94,28 +113,21 @@ uint8_t right_line[MT9V03X_H];
 
 // 加权前瞻：以85行为中心，取75~95行；行号越小，看得越远。
 // 调前瞻只需修改中心行；半径控制参与平均的范围。
-#define STEER_LOOKAHEAD_ROW 75
+// 1 盲盒赛，0 资格赛（第二次斑马线后停车）
+#define BLIND_BOX_ENABLE 1
+#define BLIND_BOX_STOP_DISTANCE 0u  // 进入状态3后追加的两轮平均编码器计数，0 立即制动
+
 #define STEER_WINDOW_RADIUS 15
 
-#if STEER_WINDOW_RADIUS < 0 || STEER_LOOKAHEAD_ROW - STEER_WINDOW_RADIUS < 0 || STEER_LOOKAHEAD_ROW + STEER_WINDOW_RADIUS >= MT9V03X_H
-#error "Steering window must be inside the camera image"
-#endif
 
-/* ===== 要调的参数（就这几个）===== */
 #define STEER_GAIN_STRAIGHT   0.30f   // 直道增益
-#define STEER_GAIN_CURVE      0.45f   // 弯道增益
-#define STEER_GAIN_SPECIAL    0.45f   // 环岛单一增益
-#define STEER_CURVE_A_ON      0.004f  // 曲率超过它 → 弯道档
-#define STEER_FF_MAX          3.0f    // 前馈最大打角（度）
+#define STEER_CURVE_A_ON      0.0035f  // 曲率超过它 → 弯道档
 
 /* ===== 基本不用动 ===== */
 #define STEER_FF_CURV_SCALE    62.5f   // 曲率×它归一化，1.0 = 给满 FF_MAX
 #define STEER_KD_STRAIGHT      0.50f   // 直道 D 项，抑制高频摆动
-#define STEER_KD_CURVE         0.50f   // 弯道 D 项（同向会变额外增益）
 #define STEER_KD_LP            0.50f   // D 项一阶低通
 #define STEER_CURVE_A_OFF      0.0016f // 低于它回直道档（= 0.4×A_ON）
-#define STEER_CURVE_FIT_TOP    70      // 曲率拟合行带上沿（越小越远）
-#define STEER_CURVE_FIT_BOTTOM 95      // 曲率拟合行带下沿
 #define STEER_FF_LP            0.70f   // 前馈一阶低通
 #define STEER_FF_SIGN          (-1.0f) // 前馈方向
 #define STEER_FB_JUMP          10.0f   // 反馈单帧最大变化（削尖峰）
@@ -131,7 +143,7 @@ static uint8_t steer_ff_count, steer_ff_handed_off;
 static float steer_entry_assist(int enabled, int fit_ok, float magnitude,
                                float target, float feedback)
 {
-    if (!enabled || STEER_FF_MAX <= 0.0f)
+    if (!enabled || gear->ff_max <= 0.0f)
     {
         steer_ff_side = steer_ff_pending = 0;
         steer_ff_count = steer_ff_handed_off = 0;
@@ -186,6 +198,35 @@ static float steer_entry_assist(int enabled, int fit_ok, float magnitude,
 static uint8_t steer_curve_now;    // 1 = 当前弯道档（带迟滞，供参数切换与着色）
 static float   steer_fb_last;      // 上一帧反馈舵量（限速用）
 static uint8_t steer_fb_ok;        // 上一帧反馈舵量是否有效
+static void select_gear(const drive_profile_t *next)
+{
+    if (gear == next) return;
+    if (next->row < STEER_WINDOW_RADIUS || next->row + STEER_WINDOW_RADIUS >= MT9V03X_H)
+        return;
+    uint32_t mask = __get_PRIMASK();
+    __disable_irq();
+    straight_boost_ticks = 0;
+    gear = next;
+    speed_target = next->target;
+    speed_OUTMAX = speed_pid_l.outmax = speed_pid_r.outmax = next->pwm_limit;
+    motor_diff_limit = next->diff_limit;
+    __set_PRIMASK(mask);
+    // Do not differentiate errors from two different lookahead windows.
+    steer_d_ok = 0;
+    steer_entry_assist(0, 0, 0.0f, 0.0f, 0.0f);
+}
+
+static void poll_gear_keys(void)
+{
+    static const key_index_enum keys[] = {KEY_4, KEY_3, KEY_2}; // C12, C13, C14
+    for (unsigned i = 0; i < 3; ++i) {
+        if (key_get_state(keys[i]) != KEY_RELEASE) {
+            key_clear_state(keys[i]);
+            select_gear(&profiles[i]);
+        }
+    }
+}
+
 
 
 // 三角权重：中心行权重11，两端权重1；只累计有效行并重新归一化。
@@ -197,10 +238,10 @@ static int get_weighted_mid_error(float *error)
     control_error = 0;
     int weighted_error = 0;
     int weight_sum = 0;
-    for (int row = STEER_LOOKAHEAD_ROW - STEER_WINDOW_RADIUS;
-         row <= STEER_LOOKAHEAD_ROW + STEER_WINDOW_RADIUS; ++row)
+    for (int row = gear->row - STEER_WINDOW_RADIUS;
+         row <= gear->row + STEER_WINDOW_RADIUS; ++row)
     {
-        int distance = row - STEER_LOOKAHEAD_ROW;
+        int distance = row - gear->row;
         int weight;
         if (!img_line_valid[row]) continue;
         if (distance < 0) distance = -distance;
@@ -213,7 +254,7 @@ static int get_weighted_mid_error(float *error)
      * Tag 4 in S4 identifies the measured-edge phase, not the locked line. */
     if (weight_sum == 0 && ring_current_state() == 4)
     {
-        for (int row = STEER_LOOKAHEAD_ROW + STEER_WINDOW_RADIUS + 1;
+        for (int row = gear->row + STEER_WINDOW_RADIUS + 1;
              row < MT9V03X_H; ++row)
         {
             if (img_line_valid[row] != 4) continue;
@@ -285,15 +326,15 @@ static void display_track_image(void)
     }
     // 仅显示本帧角点：候选黄色，四角确认后绿色。
     /* 右侧边缘两套行带标记（每套上下两条同色短横线）：
-     *   靠外 6 像素（品红）：转向控制行 STEER_LOOKAHEAD_ROW ± STEER_WINDOW_RADIUS
-     *   靠里 6 像素（黄）  ：判弯曲率拟合行 STEER_CURVE_FIT_TOP..BOTTOM */
+     *   靠外 6 像素（品红）：转向控制行 gear->row ± STEER_WINDOW_RADIUS
+     *   靠里 6 像素（黄）  ：判弯曲率拟合行 gear->fit_top..gear->fit_bottom */
     {
-        int ctl_top = STEER_LOOKAHEAD_ROW - STEER_WINDOW_RADIUS;
-        int ctl_bot = STEER_LOOKAHEAD_ROW + STEER_WINDOW_RADIUS;
+        int ctl_top = gear->row - STEER_WINDOW_RADIUS;
+        int ctl_bot = gear->row + STEER_WINDOW_RADIUS;
         int y_ct = ctl_top * IMAGE_DISPLAY_H / MT9V03X_H;
         int y_cb = ctl_bot * IMAGE_DISPLAY_H / MT9V03X_H;
-        int y_kt = STEER_CURVE_FIT_TOP    * IMAGE_DISPLAY_H / MT9V03X_H;
-        int y_kb = STEER_CURVE_FIT_BOTTOM * IMAGE_DISPLAY_H / MT9V03X_H;
+        int y_kt = gear->fit_top    * IMAGE_DISPLAY_H / MT9V03X_H;
+        int y_kb = gear->fit_bottom * IMAGE_DISPLAY_H / MT9V03X_H;
         for (int x = IMAGE_DISPLAY_W - 6; x < IMAGE_DISPLAY_W; ++x)
         {
             if (y_ct >= 0 && y_ct < IMAGE_DISPLAY_H) display_image[y_ct][x] = RGB565_MAGENTA;
@@ -362,21 +403,20 @@ static void display_track_image(void)
     draw_ring_mark(points->lower,down,RGB565_GREEN);
     draw_ring_mark(points->upper,up,RGB565_CYAN);
     /* 第一行先清空，避免不同布局互相残留。 */
-    tft180_show_string(0,96,"                ");
+    tft180_show_string(0,96,"              ");
     if(ring_current_state()){
         tft180_show_string(0,96,"C:");
         tft180_show_int(16,96,control_rows,3);
         tft180_show_string(40,96," E:");
         tft180_show_int(64,96,control_error,4);
-        tft180_show_string(96,96,"   ");
     }else{
         tft180_show_string(0, 96, "X:");
         if(cross_entry_guard()) tft180_show_string(16,96,"?");
         else tft180_show_int(16, 96, img_cross.detected, 1);
         tft180_show_string(40, 96, "P:");
         tft180_show_int(56, 96, cross_path_state, 1);
-        tft180_show_string(80, 96, "M:");
-        tft180_show_int(96, 96, img_cross.corner_mask, 2);
+        tft180_show_string(72, 96, "M:");
+        tft180_show_int(88, 96, img_cross.corner_mask, 2);
     }
     /* 第二行右侧：0 = 普通巡线；L1~L5 = 左侧环岛；R1~R5 = 右侧环岛 */
     {
@@ -400,16 +440,20 @@ static void display_track_image(void)
         char line[17];
         uint32 pwm, sample;
         int left, right, target;
+        uint8_t boost_mode;
         do {
             sample = motor_sample_id;
             left = encoder_data_1;
             right = encoder_data_2;
             target = motor_target_display;
+            boost_mode = boost_mode_display;
             pwm = motor_pwm_snapshot;
         } while (sample != motor_sample_id);
         snprintf(line, sizeof line, "V%3d S%3d Z%d%d", (int)valid_rows, (int)single_rows,
                  (int)zebra_pass_count, img_zebra.detected ? 2 : (int)img_zebra.candidate);
         tft180_show_string(0, 112, line);
+        char mode[3] = {gear->label, boost_mode ? 'X' : 'N', 0};
+        tft180_show_string(112, 96, mode);
         snprintf(line, sizeof line, "L%4d R%4d T%3d", left, right, target);
         tft180_show_string(0, 128, line);
         /* Lowercase wheel labels indicate reverse braking. M is the forward PI limit. */
@@ -428,6 +472,7 @@ int main(void)
     debug_init();                  // 调试端口初始化
     system_delay_ms(300);          // 等待主板其他外设上电完成
 
+    blind_box_config(BLIND_BOX_ENABLE, BLIND_BOX_STOP_DISTANCE);
     Init();
     interrupt_global_enable(0);
 
@@ -438,6 +483,7 @@ int main(void)
         if (key_get_state(KEY_1) != KEY_RELEASE)
         {
             key_clear_state(KEY_1);
+            straight_boost_ticks = 0;
             zebra_reset_counters();
             cross_reset_counters();
             ring_reset_all();
@@ -446,6 +492,8 @@ int main(void)
             pwm_set_duty(SERVO_MOTOR_PWM, SERVO_MOTOR_DUTY(servo_motor_duty_middle));
             motor_diff_steer = 0.0f;
         }
+
+        else poll_gear_keys();
 
         //  mt9v03x摄像头
         if (mt9v03x_finish_flag)
@@ -471,8 +519,8 @@ int main(void)
                          left_line, right_line);
             track_special_process((const uint8_t *)image, MT9V03X_H, MT9V03X_W,
                           left_line, mid_line, right_line,
-                          STEER_LOOKAHEAD_ROW-STEER_WINDOW_RADIUS,
-                          STEER_LOOKAHEAD_ROW+STEER_WINDOW_RADIUS);
+                          gear->row-STEER_WINDOW_RADIUS,
+                          gear->row+STEER_WINDOW_RADIUS);
 
             uint8_t zebra_eligible = !ring_current_state() && !cross_path_state;
             /* 红砖检测仍在调试，暂时关闭每帧调用。
@@ -502,9 +550,9 @@ int main(void)
                 {
                     int ok_l = 0, ok_r = 0, n = 0;
                     float cl = edge_curvature(left_line,  1, MT9V03X_H, MT9V03X_W,
-                                              STEER_CURVE_FIT_TOP, STEER_CURVE_FIT_BOTTOM, &ok_l);
+                                              gear->fit_top, gear->fit_bottom, &ok_l);
                     float cr = edge_curvature(right_line, 2, MT9V03X_H, MT9V03X_W,
-                                              STEER_CURVE_FIT_TOP, STEER_CURVE_FIT_BOTTOM, &ok_r);
+                                              gear->fit_top, gear->fit_bottom, &ok_r);
                     curv_ok = (ok_l || ok_r) ? 1 : 0;
                     if (ok_l) { curv_signed += cl; ++n; }
                     if (ok_r) { curv_signed += cr; ++n; }
@@ -542,12 +590,12 @@ int main(void)
                 float steer_kp, steer_kd;
                 if (curv_enabled)
                 {
-                    steer_kp = steer_curve_now ? STEER_GAIN_CURVE : STEER_GAIN_STRAIGHT;
-                    steer_kd = steer_curve_now ? STEER_KD_CURVE    : STEER_KD_STRAIGHT;
+                    steer_kp = steer_curve_now ? gear->curve_p : STEER_GAIN_STRAIGHT;
+                    steer_kd = steer_curve_now ? gear->curve_d    : STEER_KD_STRAIGHT;
                 }
                 else
                 {
-                    steer_kp = STEER_GAIN_SPECIAL;
+                    steer_kp = gear->ring_p;
                     steer_kd = 0.5f;
                 }
 
@@ -571,7 +619,7 @@ int main(void)
 
                 float feedback = -steer_fb_last * SERVO_DIR;
                 float curvature = MAX(-1.0f, MIN(1.0f, curv_signed * STEER_FF_CURV_SCALE));
-                float target = STEER_FF_SIGN * STEER_FF_MAX * curvature;
+                float target = STEER_FF_SIGN * gear->ff_max * curvature;
                 float assist = steer_entry_assist(curv_enabled, curv_ok, curv_mag,
                                                   target, feedback);
                 float tmp_duty = servo_motor_duty_middle + feedback + assist;
@@ -581,11 +629,16 @@ int main(void)
                 pwm_set_duty(SERVO_MOTOR_PWM, SERVO_MOTOR_DUTY(tmp_duty));
                 motor_diff_steer = (servo_motor_duty_middle - tmp_duty) * SERVO_DIR;
                 steer_d_ok = 1;
+                // Refresh for five 10 ms ticks only with a valid straight frame.
+                straight_boost_ticks = (curv_ok && !steer_curve_now &&
+                    !ring_current_state() && !cross_path_state && !cross_entry_guard() &&
+                    !img_zebra.candidate && !img_zebra.detected) ? 5u : 0u;
             }
             else
             {
                 /* 本帧没有有效中线：清掉全部历史，下一帧重新起算 */
                 steer_d_ok = 0;
+                straight_boost_ticks = 0;
                 steer_fb_ok = 0;
                 steer_ff = 0.0f;
                 steer_ff_count = 0;

@@ -26,12 +26,37 @@
 #define ZEBRA_MIN_ROWS 3
 #define ZEBRA_PARTIAL_ROWS 5
 #define ZEBRA_ANCHOR_DISTANCE 24
-#define ZEBRA_CONFIRM_FRAMES 3
+#define ZEBRA_CONFIRM_FRAMES 2
 #define ZEBRA_RELEASE_FRAMES 5
-#define ZEBRA_FRAME_DY 24
+#define ZEBRA_FRAME_DY_MIN (-8)
+#define ZEBRA_FRAME_DY_MAX 70
 #define ZEBRA_FRAME_DX 16
 img_zebra_info_t img_zebra;
 volatile uint8_t zebra_stop_requested;
+volatile uint8_t blind_box_state;
+extern volatile float enc_distance;
+static uint8_t box_enabled;
+static uint32_t box_counts;
+static volatile float box_start;
+static volatile uint8_t slow_ticks;
+
+void blind_box_config(uint8_t enabled, uint32_t counts)
+{
+    box_enabled = enabled;
+    box_counts = counts;
+}
+
+void blind_box_enter_s3(void)
+{
+    if (blind_box_state != BOX_WAIT_RING) return;
+    if (box_counts == 0) {
+        blind_box_state = BOX_STOP;
+        zebra_stop_requested = 1;
+    } else {
+        box_start = enc_distance;
+        blind_box_state = BOX_IN_RING;
+    }
+}
 uint8_t zebra_pass_count;
 static uint8_t zebra_rows, zebra_cols;
 static int zebra_prev_y, zebra_prev_x, zebra_prev_width;
@@ -42,6 +67,8 @@ static int zebra_abs(int value) { return value < 0 ? -value : value; }
 /* 复位斑马线计数与停车锁存，相当于重新上电后的初始状态。 */
 void zebra_reset_counters(void)
 {
+    blind_box_state = BOX_LAP1;
+    slow_ticks = 0;
     zebra_pass_count = 0;
     zebra_stop_requested = 0;
     zebra_armed = 1;
@@ -56,13 +83,15 @@ void zebra_reset_counters(void)
 #define ZEBRA_REARM_FRAMES 12
 void zebra_race_update(uint8_t eligible)
 {
-    if (zebra_stop_requested) return;
+    if (zebra_stop_requested || blind_box_state != BOX_LAP1) return;
     if (!eligible || img_zebra.candidate)
     {
         zebra_clear_frames = 0;
         if (eligible && zebra_armed && img_zebra.hits >= ZEBRA_CONFIRM_FRAMES)
         {
             ++zebra_pass_count;
+            if (box_enabled && zebra_pass_count == 2)
+                blind_box_state = BOX_WAIT_RING;
             zebra_armed = 0;
         }
         return;
@@ -75,17 +104,20 @@ void zebra_race_update(uint8_t eligible)
         zebra_armed = 1;
 }
 
-// 目标速度在 20 ms 内归零，随后由 10 ms 中断做反向制动（最多 200 ms）。
+// 目标速度在 20 ms 内归零，随后由 10 ms 中断做反向制动（最多 400 ms）。
 #define ZEBRA_STOP_DELAY_TICKS 0
 #define ZEBRA_SLOW_TICKS       2
 float zebra_motor_target(float cruise_target)
 {
-    static uint8_t ticks;
+    if (blind_box_state == BOX_IN_RING && enc_distance - box_start >= (float)box_counts) {
+        blind_box_state = BOX_STOP;
+        zebra_stop_requested = 1;
+    }
     if (!zebra_stop_requested) return cruise_target;
-    if (ticks >= ZEBRA_STOP_DELAY_TICKS + ZEBRA_SLOW_TICKS) return 0.0f;
-    ++ticks;
+    if (slow_ticks >= ZEBRA_STOP_DELAY_TICKS + ZEBRA_SLOW_TICKS) return 0.0f;
+    ++slow_ticks;
     return cruise_target *
-        (1.0f - (float)(ticks - ZEBRA_STOP_DELAY_TICKS) / (float)ZEBRA_SLOW_TICKS);
+        (1.0f - (float)(slow_ticks - ZEBRA_STOP_DELAY_TICKS) / (float)ZEBRA_SLOW_TICKS);
 }
 
 /* 必须在邻近完整赛道内：使用当前帧正常双边行，避开被黑条切碎的行。
@@ -188,7 +220,8 @@ void zebra_detect(const uint8_t *image, uint8_t rows, uint8_t cols,
         int y = (img_zebra.top + img_zebra.bottom) / 2;
         int x = (img_zebra.left + img_zebra.right) / 2;
         int width = img_zebra.right - img_zebra.left + 1;
-        int same = zebra_abs(y - zebra_prev_y) <= ZEBRA_FRAME_DY &&
+        int dy = y - zebra_prev_y; /* Positive toward the bottom of the image. */
+        int same = dy >= ZEBRA_FRAME_DY_MIN && dy <= ZEBRA_FRAME_DY_MAX &&
                    zebra_abs(x - zebra_prev_x) <= ZEBRA_FRAME_DX &&
                    width * 2 >= zebra_prev_width && width <= zebra_prev_width * 2;
         if (!same) { hits = 0; latched = 0; }

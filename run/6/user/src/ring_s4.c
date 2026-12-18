@@ -211,10 +211,10 @@ static void apply_exit_bridge(const uint8_t *image,int rows,int cols,s1_point_t 
 }
 
 /* Last black row above the road at the outer frame. Require three
- * adjacent columns below row 80 on a 120-row image. */
+ * adjacent columns below row 90 on a 120-row image. */
 static int exit_edge_below_threshold(const uint8_t *image,int rows,int cols)
 {
-    const int threshold=rows*2/3;
+    const int threshold=rows*3/4;
     int inward=g_ring_side<0?1:-1;
     int side=inward>0?0:cols-1;
     int support=0;

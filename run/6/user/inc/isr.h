@@ -26,6 +26,7 @@
 extern volatile uint32 motor_pwm_snapshot;
 extern volatile uint32 motor_sample_id;
 extern volatile int motor_target_display;
+extern volatile uint8_t boost_mode_display;
 extern volatile int16 encoder_data_1;
 extern volatile int16 encoder_data_2;
 extern int16 encoder_data_3;
